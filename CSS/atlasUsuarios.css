@@ -1131,7 +1131,8 @@
 
   .atlas-users-main{
     height:auto!important;
-    min-height:100vh!important;
+    min-height:0!important;
+    max-height:none!important;
     padding:8px 8px 96px!important;
     overflow:visible!important;
   }
@@ -1146,11 +1147,24 @@
   .atlas-users-list-panel,
   .atlas-user-detail-panel{
     height:auto;
-    min-height:570px;
+    min-height:0;
   }
 
   .atlas-users-list{
-    max-height:620px;
+    flex:0 1 auto;
+    max-height: min(340px, 45dvh);
+    overflow-y:auto;
+    overscroll-behavior:auto;
+    scrollbar-width:thin;
+  }
+
+  .atlas-users-workspace{
+    align-content:start;
+    grid-auto-rows:max-content;
+  }
+
+  .atlas-tab-scroll-area{
+    overscroll-behavior:auto;
   }
 
   #conteudoUsuario{
