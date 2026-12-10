@@ -24,11 +24,11 @@
 
 
 
-<link rel="stylesheet" href="./CSS/relatorios/relatorios.css?v=20261110-atividade-ficha02">
+<link rel="stylesheet" href="./CSS/relatorios/relatorios.css?v=20261205-carga-estavel">
 <link rel="stylesheet" href="./CSS/componentes/atlasPaginacao.css?v=20261109-fix02">
 </head>
 
-<body>
+<body class="atlas-rel-mov-ativo">
 <!-- ===================================== -->
 <!-- BLOQUEIO DE LOGIN                     -->
 <!-- ===================================== -->
@@ -125,11 +125,12 @@
         <option value="">Todos os cadastros</option><option value="NOVO">Novos do sistema</option>
         <option value="LEGADO">Patrimônio legado</option><option value="PAT">Códigos PAT</option><option value="ANTIGO">Códigos antigos</option>
       </select></label>
-      <label class="atlas-status-filtro"><span>Status</span><button type="button" class="atlas-status-botao" id="atlasStatusBotao" onclick="atlasAlternarStatusFiltro()">Todos os status ▾</button><div id="atlasStatusOpcoes" class="atlas-status-opcoes" hidden>
+      <label class="atlas-status-filtro"><span>Status</span><button type="button" class="atlas-status-botao" id="atlasStatusBotao" onclick="atlasAlternarStatusFiltro()">Ativos não baixados ▾</button><div id="atlasStatusOpcoes" class="atlas-status-opcoes" hidden>
         <label><input type="checkbox" value="ESTOQUE" onchange="atlasStatusAlterado()"> Estoque</label>
         <label><input type="checkbox" value="EM_USO" onchange="atlasStatusAlterado()"> Em uso</label>
         <label><input type="checkbox" value="MANUTENCAO" onchange="atlasStatusAlterado()"> Manutenção</label>
-        <label><input type="checkbox" value="BAIXADO" onchange="atlasStatusAlterado()"> Baixado</label>
+        <label><input type="checkbox" value="EM_TRANSITO" onchange="atlasStatusAlterado()"> Em trânsito</label>
+        <label><input type="checkbox" value="BAIXADO" onchange="atlasStatusAlterado()"> Baixado (histórico)</label>
         <button type="button" onclick="atlasLimparStatus()">Limpar seleção</button></div>
         <select id="filtroStatus" hidden><option value="">Todos os status</option><option value="ESTOQUE">Estoque</option><option value="EM_USO">Em uso</option><option value="MANUTENCAO">Manutenção</option><option value="BAIXADO">Baixado</option></select>
       </label>
@@ -190,7 +191,7 @@
     <div class="atlas-mov-sienge-dialog-footer">
       <button type="button" class="atlas-mov-sienge-secondary" onclick="abrirModalSienge()" data-permissao="SIENGE_EXPORTAR"><i class="fa-solid fa-gears"></i> Códigos Sienge</button>
       <button type="button" class="atlas-mov-sienge-secondary" onclick="atlasMovFecharSienge()">Cancelar</button>
-      <button type="button" class="atlas-mov-sienge-primary" onclick="exportarSiengeCSV()" data-permissao="SIENGE_EXPORTAR"><i class="fa-solid fa-file-export"></i> Exportar CSV Sienge</button>
+      <button type="button" class="atlas-mov-sienge-primary" onclick="exportarSiengeCSV(true)" data-permissao="SIENGE_EXPORTAR"><i class="fa-solid fa-file-export"></i> Exportar CSV Sienge</button>
     </div>
   </section>
 </div>
@@ -199,7 +200,7 @@
   <div class="relatorio-doc-topo">
     <div>
       <div class="relatorio-doc-empresa">BDR CONSTRUART</div>
-      <div class="relatorio-doc-titulo">RELATÓRIO DE ATIVIDADES PATRIMONIAIS</div>
+      <div class="relatorio-doc-titulo" id="relatorioDocTitulo">RELATÓRIO DE ATIVIDADES PATRIMONIAIS</div>
     </div>
     <div class="relatorio-doc-data" id="relatorioDocEmissao"></div>
   </div>
@@ -210,9 +211,10 @@
     <div><b>Período efetivo dos lançamentos:</b> <span id="relatorioDocPeriodoEfetivo">-</span></div>
     <div><b>Relatório emitido por:</b> <span id="relatorioDocUsuario">-</span></div>
     <div><b>Total de patrimônios:</b> <span id="relatorioDocTotal">0</span></div>
+    <div id="relatorioDocValorAtivoCampo" hidden><b>Valor patrimonial ativo:</b> <span id="relatorioDocValorAtivo">-</span></div>
   </div>
 
-  <div class="relatorio-doc-declaracao">
+  <div class="relatorio-doc-declaracao" id="relatorioDocDescricao">
     Relação dos patrimônios cadastrados no Atlas/BDR, contendo data, valor,
     identificação, usuário responsável e obra/setor de lançamento.
   </div>
@@ -274,7 +276,7 @@
 
     <!-- Assinatura completa: aparece somente no final do relatório conferido. -->
     <div id="relatorioConferenciaImpressao" class="relatorio-conferencia-impressao">
-      <div class="relatorio-conferencia-titulo">CONFERÊNCIA PATRIMONIAL</div>
+      <div class="relatorio-conferencia-titulo" id="relatorioTituloConferencia">CONFERÊNCIA PATRIMONIAL</div>
       <div class="relatorio-conferencia-codigo">
         <b>ID da Conferência:</b> <span id="relatorioAssinaturaCodigo">-</span>
       </div>
@@ -283,10 +285,16 @@
         <div><b>Data:</b> <span id="relatorioAssinaturaData">-</span></div>
         <div class="relatorio-conferencia-funcao"><b>Função:</b> <span id="relatorioAssinaturaFuncao">-</span></div>
       </div>
+      <p id="relatorioDeclaracaoResponsabilidade" class="relatorio-declaracao-responsabilidade" hidden></p>
+      <div id="relatorioEntregaDados" hidden class="relatorio-entrega-dados">
+        <div><b>Entrega registrada por:</b> <span id="relatorioEntreguePor">-</span></div>
+        <div id="relatorioObservacaoCampo" hidden><b>Observações:</b> <span id="relatorioObservacaoTermo"></span></div>
+      </div>
       <div class="relatorio-conferencia-assinatura">
         <img id="relatorioAssinaturaImagem" alt="Assinatura manuscrita do responsável">
         <div class="relatorio-conferencia-linha"></div>
         <div id="relatorioAssinaturaNomeFinal">-</div>
+        <div id="relatorioRecebedorLegenda" hidden>Responsável pelo recebimento</div>
       </div>
     </div>
   </div>
@@ -301,7 +309,7 @@
 <div class="card card-movimentacoes atlas-rel-painel" data-atlas-painel="movimentacoes" id="atlasMovimentacoesCard">
   <!-- O título, o logo e a navegação são responsabilidade do Shell Atlas. -->
 
-  <section class="atlas-mov-panel atlas-mov-filters" aria-labelledby="atlasMovTituloFiltros">
+  <section class="atlas-mov-panel atlas-mov-filters" inert aria-busy="true" aria-labelledby="atlasMovTituloFiltros">
     <div class="atlas-mov-panel-head">
       <h3 id="atlasMovTituloFiltros"><i class="fa-solid fa-filter" aria-hidden="true"></i> Filtros da Consulta</h3>
       <div class="atlas-mov-header-controls">
@@ -341,7 +349,7 @@
         </div>
         <div class="atlas-mov-field atlas-mov-field-type"><span id="atlasMovLblTipos">Tipo de registro</span>
           <div class="atlas-mov-multi" data-mov-multi="tipos">
-            <button type="button" class="atlas-mov-multi-trigger" aria-labelledby="atlasMovLblTipos" aria-expanded="false" onclick="atlasMovAlternarMulti('tipos')"><i class="fa-solid fa-arrow-right-arrow-left" aria-hidden="true"></i><span class="atlas-mov-multi-selected">Todos os registros</span><i class="fa-solid fa-chevron-down atlas-mov-chevron" aria-hidden="true"></i></button>
+            <button type="button" class="atlas-mov-multi-trigger" aria-labelledby="atlasMovLblTipos" aria-expanded="false" onclick="atlasMovAlternarMulti('tipos')"><i class="fa-solid fa-arrow-right-arrow-left" aria-hidden="true"></i><span class="atlas-mov-multi-selected">Cadastros de patrimônio</span><i class="fa-solid fa-chevron-down atlas-mov-chevron" aria-hidden="true"></i></button>
             <div class="atlas-mov-multi-popup" hidden><div class="atlas-mov-multi-options"></div><div class="atlas-mov-multi-actions"><button type="button" onclick="atlasMovSelecionarTodosMulti('tipos')">Marcar todos</button><button type="button" onclick="atlasMovLimparMulti('tipos')">Limpar</button><button type="button" onclick="atlasMovAlternarMulti('tipos',false)">Concluir</button></div></div>
           </div>
         </div>
@@ -351,9 +359,12 @@
             <div class="atlas-mov-multi-popup" hidden><div class="atlas-mov-multi-options"></div><div class="atlas-mov-multi-actions"><button type="button" onclick="atlasMovSelecionarTodosMulti('status')">Marcar todos</button><button type="button" onclick="atlasMovLimparMulti('status')">Limpar</button><button type="button" onclick="atlasMovAlternarMulti('status',false)">Concluir</button></div></div>
           </div>
         </div>
-        <div class="atlas-mov-field atlas-mov-field-search"><span>Pesquisa rápida</span><div class="atlas-mov-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input id="atlasMovBusca" type="search" placeholder="Código PAT, patrimônio, remessa, pessoa ou obra..." oninput="atlasMovMudouFiltro()" aria-label="Buscar movimentações"></div></div>
+        <label class="bdr-rel-valor bdr-rel-min" data-permissao="VALORES_VER"><span>Valor mín. (R$)</span><input id="bdrRelValorMin" type="text" placeholder="1.200,00" inputmode="decimal"></label>
+        <label class="bdr-rel-valor bdr-rel-max" data-permissao="VALORES_VER"><span>Valor máx. (R$)</span><input id="bdrRelValorMax" type="text" placeholder="Sem máximo" inputmode="decimal"></label>
+        <div class="atlas-mov-field atlas-mov-field-search"><span>Pesquisa rápida</span><div class="atlas-mov-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input id="atlasMovBusca" type="search" placeholder="Código PAT, patrimônio, pessoa ou obra..." oninput="atlasMovMudouFiltro()" aria-label="Buscar registros"></div></div>
         <button type="button" class="atlas-mov-btn atlas-mov-btn-search" onclick="atlasMovMudouFiltro()"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> Consultar</button>
       </div>
+      <p id="bdrRelValorErro" role="alert" hidden>Informe valores válidos. O valor máximo deve ser igual ou superior ao mínimo.</p>
       <div class="atlas-mov-advanced" id="atlasMovAvancados" hidden>
         <div class="atlas-mov-field atlas-mov-field-category"><span id="atlasMovLblCategorias">Tipo de patrimônio</span>
           <div class="atlas-mov-multi" data-mov-multi="categorias">
@@ -362,7 +373,7 @@
           </div>
         </div>
         <label class="atlas-mov-field atlas-mov-field-direction"><span>Obra selecionada no</span><select id="atlasMovSentido" onchange="atlasMovMudouFiltro()"><option value="ambas">Origem ou destino</option><option value="origem">Somente origem</option><option value="destino">Somente destino</option></select></label>
-        <div class="atlas-mov-advanced-help"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> Consulta inicial: todos os cadastros e movimentações nas obras autorizadas. Sem seleção, cada filtro considera todas as opções; marque funcionário, obra ou tipo para restringir a consulta. O período inicia em Todo o período.</div>
+        <div class="atlas-mov-advanced-help"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> Consulta inicial: cadastros de patrimônio nas obras autorizadas. Para consultar movimentações, altere Tipo de registro. O período inicia em Todo o período.</div>
       </div>
     </div>
   </section>
@@ -371,14 +382,14 @@
 
   <section class="atlas-mov-panel atlas-mov-results" aria-labelledby="atlasMovTituloResultados">
     <div class="atlas-mov-results-sticky" id="atlasMovResultsSticky">
-    <div class="atlas-mov-panel-head atlas-mov-results-head"><h3 id="atlasMovTituloResultados"><i class="fa-solid fa-list-check" aria-hidden="true"></i> Resultados da Consulta</h3><div class="atlas-mov-results-tools"><span id="atlasMovContador">—</span><label class="atlas-mov-sort-label">Ordenar <select id="atlasMovOrdenacao" onchange="atlasMovMudouFiltro()"><option value="data_desc">Mais recentes</option><option value="data_asc">Mais antigos</option><option value="patrimonio">Patrimônio (A–Z)</option><option value="responsavel">Responsável (A–Z)</option><option value="descricao">Descrição (A–Z)</option><option value="tipo">Movimentação (A–Z)</option><option value="origem">Origem (A–Z)</option><option value="destino">Destino (A–Z)</option><option value="status">Status (A–Z)</option></select></label></div></div>
-      <div class="atlas-mov-paginacao atlas-mov-paginacao-topo" id="atlasMovPaginacaoTopo"></div>
-      <div class="atlas-mov-heading-scroll" id="atlasMovCabecalhoScroll"><table class="atlas-mov-tabela atlas-mov-tabela-head"><colgroup><col style="width:8%"><col style="width:10%"><col style="width:14%"><col style="width:9%"><col style="width:15%"><col style="width:15%"><col style="width:10%"><col style="width:10%"><col style="width:6%"><col style="width:3%"></colgroup><thead><tr><th><button type="button" class="atlas-mov-sort-col" onclick="atlasMovOrdenarColuna('data_desc')" title="Ordenar por Data/Hora"><span id="atlasMovColData">Data/Hora</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" onclick="atlasMovOrdenarColuna('patrimonio')" title="Ordenar por Patrimônio">Patrimônio <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" onclick="atlasMovOrdenarColuna('descricao')" title="Ordenar por Descrição do Bem">Descrição do Bem <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" onclick="atlasMovOrdenarColuna('tipo')" title="Ordenar por Movimentação"><span id="atlasMovColTipo">Movimentação</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" onclick="atlasMovOrdenarColuna('origem')" title="Ordenar por Origem"><span id="atlasMovColOrigem">Origem</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" onclick="atlasMovOrdenarColuna('destino')" title="Ordenar por Destino"><span id="atlasMovColDestino">Destino</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><span class="atlas-mov-col-ator" id="atlasMovColEnviado">Enviado por</span></th><th><button type="button" class="atlas-mov-sort-col" onclick="atlasMovOrdenarColuna('responsavel')" title="Ordenar por responsável ou executor"><span id="atlasMovColResponsavel">Responsável</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" onclick="atlasMovOrdenarColuna('status')" title="Ordenar por Status">Status <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th>Ações</th></tr></thead></table></div>
+    <div class="atlas-mov-panel-head atlas-mov-results-head"><h3 id="atlasMovTituloResultados"><i class="fa-solid fa-list-check" aria-hidden="true"></i> Resultados da Consulta</h3><div class="atlas-mov-results-tools"><span id="atlasMovContador">Carregando…</span><label class="atlas-mov-sort-label">Ordenar <select id="atlasMovOrdenacao" disabled onchange="atlasMovMudouFiltro()"><option value="data_desc">Mais recentes</option><option value="data_asc">Mais antigos</option><option value="patrimonio">Patrimônio (A–Z)</option><option value="responsavel">Responsável (A–Z)</option><option value="descricao">Descrição (A–Z)</option><option value="tipo">Movimentação (A–Z)</option><option value="origem">Origem (A–Z)</option><option value="destino">Destino (A–Z)</option><option value="status">Status (A–Z)</option></select></label></div></div>
+      <div class="atlas-mov-paginacao atlas-mov-paginacao-topo" id="atlasMovPaginacaoTopo" aria-busy="true" inert><span class="atlas-rel-pg-placeholder">Conferindo total de registros…</span></div>
+      <div class="atlas-mov-heading-scroll" id="atlasMovCabecalhoScroll"><table class="atlas-mov-tabela atlas-mov-tabela-head"><colgroup><col style="width:8%"><col style="width:10%"><col style="width:14%"><col style="width:9%"><col style="width:15%"><col style="width:15%"><col style="width:10%"><col style="width:10%"><col style="width:6%"><col style="width:3%"></colgroup><thead><tr><th><button type="button" class="atlas-mov-sort-col" disabled onclick="atlasMovOrdenarColuna('data_desc')" title="Ordenar por Data/Hora"><span id="atlasMovColData">Data cadastro</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" disabled onclick="atlasMovOrdenarColuna('patrimonio')" title="Ordenar por Patrimônio">Patrimônio <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" disabled onclick="atlasMovOrdenarColuna('descricao')" title="Ordenar por Descrição do Bem">Descrição do Bem <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" disabled onclick="atlasMovOrdenarColuna('tipo')" title="Ordenar por Movimentação"><span id="atlasMovColTipo">Marca / Modelo · Valor</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" disabled onclick="atlasMovOrdenarColuna('origem')" title="Ordenar por Origem"><span id="atlasMovColOrigem">Origem registrada</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" disabled onclick="atlasMovOrdenarColuna('destino')" title="Ordenar por Destino"><span id="atlasMovColDestino">Obra atual</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><span class="atlas-mov-col-ator" id="atlasMovColEnviado">Cadastrado por</span></th><th><button type="button" class="atlas-mov-sort-col" disabled onclick="atlasMovOrdenarColuna('responsavel')" title="Ordenar por responsável ou executor"><span id="atlasMovColResponsavel">Responsável / Baixa</span> <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th><button type="button" class="atlas-mov-sort-col" disabled onclick="atlasMovOrdenarColuna('status')" title="Ordenar por Status">Status <i class="fa-solid fa-sort" aria-hidden="true"></i></button></th><th>Ações</th></tr></thead></table></div>
     </div>
 
-    <p id="atlasMovAviso" role="status" class="atlas-mov-notice">Carregando patrimônios e histórico...</p>
-    <div class="atlas-mov-table-wrap" role="region" aria-label="Tabela de movimentações" tabindex="0"><table class="atlas-mov-tabela atlas-mov-tabela-body"><colgroup><col style="width:8%"><col style="width:10%"><col style="width:14%"><col style="width:9%"><col style="width:15%"><col style="width:15%"><col style="width:10%"><col style="width:10%"><col style="width:6%"><col style="width:3%"></colgroup><tbody id="atlasMovCorpo"><tr><td colspan="10">Carregando...</td></tr></tbody></table></div>
-    <div class="atlas-mov-paginacao atlas-mov-paginacao-baixo" id="atlasMovPaginacaoBaixo"></div>
+    <p id="atlasMovAviso" role="status" class="atlas-mov-notice">Carregando patrimônios...</p>
+    <div class="atlas-mov-table-wrap" role="region" aria-label="Tabela de movimentações" tabindex="0"><table class="atlas-mov-tabela atlas-mov-tabela-body"><colgroup><col style="width:8%"><col style="width:10%"><col style="width:14%"><col style="width:9%"><col style="width:15%"><col style="width:15%"><col style="width:10%"><col style="width:10%"><col style="width:6%"><col style="width:3%"></colgroup><tbody id="atlasMovCorpo"><tr><td colspan="10" class="atlas-rel-skeleton" aria-label="Carregando patrimônios"><span></span><span></span><span></span><span></span><span></span><span></span></td></tr></tbody></table></div>
+    <div class="atlas-mov-paginacao atlas-mov-paginacao-baixo" id="atlasMovPaginacaoBaixo" aria-busy="true" inert><span class="atlas-rel-pg-placeholder">Conferindo total de registros…</span></div>
   </section>
 
   <section class="atlas-mov-summary" aria-label="Resumo dos resultados filtrados"><div class="atlas-mov-summary-title"><i class="fa-solid fa-circle-info" aria-hidden="true"></i><div><strong>Resumo do Relatório</strong><small id="atlasMovResumoPeriodo">Período: todo o histórico</small></div></div><div id="bdrMovIndicadores" class="bdr-mov-indicadores" aria-live="polite"></div></section>
@@ -533,6 +544,7 @@ Importar Excel/CSV</h3>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js"></script>
 <script src="./JS/supabaseClient.js"></script>
 <script src="./JS/bdrCore.js"></script>
+<script src="./JS/atlasPatrimonial.js?v=20261125"></script>
 <script src="./JS/bdrNotificacoes.js?v=20261110-escopo-obra01"></script>
 <script src="./JS/bdrMenuPermissoes.js"></script>
 <script src="./JS/bdr-menu-ocultar-de-verdade.js?v=20260629-2"></script>
@@ -542,17 +554,22 @@ Importar Excel/CSV</h3>
   <div class="atlas-conf-modal">
     <div class="atlas-conf-modal-head">
       <div>
-        <h2>✍ Conferência de patrimônios</h2>
-        <p>O responsável confere a relação e assina diretamente na tela.</p>
+        <h2>✍ Termo de responsabilidade patrimonial</h2>
+        <p>Confira a relação da obra e entregue a tela ao responsável para assinar.</p>
       </div>
-      <button type="button" class="atlas-conf-fechar" onclick="fecharConferenciaPatrimonial()">×</button>
+      <button type="button" class="atlas-conf-fechar" onclick="fecharConferenciaPatrimonial()" aria-label="Fechar" title="Fechar"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></button>
     </div>
 
     <div class="atlas-conf-resumo">
       <div><span>Obra/setor</span><strong id="confObraNome">-</strong></div>
-      <div><span>Patrimônios conferidos</span><strong id="confQuantidade">0</strong></div>
+      <div><span>Patrimônios relacionados</span><strong id="confQuantidade">0</strong></div>
     </div>
 
+    <p id="confEscopo" class="atlas-conf-escopo"></p>
+    <details id="confRevisarLista" class="atlas-conf-revisao">
+      <summary>Ver relação completa que será assinada</summary>
+      <div class="atlas-conf-lista-scroll"><table><thead><tr><th>Nº</th><th>Identificação</th><th>Patrimônio</th><th>Status</th><th>Marca / modelo / série</th></tr></thead><tbody id="confListaPatrimonios"></tbody></table></div>
+    </details>
     <div class="atlas-conf-form">
       <label>Nome do responsável
         <input id="confResponsavelNome" type="text" autocomplete="name" placeholder="Nome completo">
@@ -560,8 +577,8 @@ Importar Excel/CSV</h3>
       <label>Cargo
         <input id="confResponsavelCargo" type="text" placeholder="Ex.: Almoxarife">
       </label>
-      <label class="atlas-conf-wide">Função na conferência
-        <input id="confResponsavelFuncao" type="text" placeholder="Ex.: Responsável pela conferência">
+      <label class="atlas-conf-wide">Função / responsabilidade
+        <input id="confResponsavelFuncao" type="text" placeholder="Ex.: Responsável pela guarda e controle patrimonial">
       </label>
       <label class="atlas-conf-wide">Observação opcional
         <textarea id="confObservacao" rows="2" placeholder="Alguma observação da conferência"></textarea>
@@ -569,7 +586,7 @@ Importar Excel/CSV</h3>
     </div>
 
     <div class="atlas-conf-texto">
-      Confirmo que conferi a relação de patrimônios apresentada para esta obra/setor na data indicada.
+      <label class="atlas-conf-aceite"><input type="checkbox" id="confAceiteResponsabilidade"><span id="confDeclaracao"></span></label>
     </div>
 
     <div class="atlas-conf-assinatura-box">
@@ -583,7 +600,7 @@ Importar Excel/CSV</h3>
 
     <div class="atlas-conf-acoes">
       <button type="button" class="atlas-conf-cancelar" onclick="fecharConferenciaPatrimonial()">Cancelar</button>
-      <button type="button" id="btnSalvarConferencia" class="atlas-conf-salvar" onclick="salvarConferenciaPatrimonial()">✓ Confirmar conferência</button>
+      <button type="button" id="btnSalvarConferencia" class="atlas-conf-salvar" onclick="salvarConferenciaPatrimonial()">✓ Confirmar assinatura</button>
     </div>
   </div>
 </div>
@@ -595,7 +612,7 @@ Importar Excel/CSV</h3>
         <h2>📚 Relatórios assinados</h2>
         <p>Conferências patrimoniais já registradas e salvas.</p>
       </div>
-      <button type="button" class="atlas-conf-fechar" onclick="fecharRelatoriosAssinados()">×</button>
+      <button type="button" class="atlas-conf-fechar" onclick="fecharRelatoriosAssinados()" aria-label="Fechar" title="Fechar"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></button>
     </div>
     <div id="listaRelatoriosAssinados" class="atlas-assinados-lista">
       <div class="atlas-assinados-carregando">Carregando relatórios assinados...</div>
@@ -604,7 +621,8 @@ Importar Excel/CSV</h3>
 </div>
 
 <script src="./JS/componentes/atlasPaginacao.js?v=20261109-fix02"></script>
-<script src="./JS/relatorios/relatorios.js?v=20261110-escopo-obra01"></script>
+<script src="./JS/componentes/atlasGaleria.js?v=20261130-galeria"></script>
+<script src="./JS/relatorios/relatorios.js?v=20261207-automatizar-permissao"></script>
 <script src="https://cdn.jsdelivr.net/npm/xlsx/dist/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <script src="./JS/sienge-insumos-fallback.js"></script>
@@ -613,7 +631,7 @@ Importar Excel/CSV</h3>
 <script src="./JS/relatorios/relatorios-navegacao.js"></script>
 <script src="./JS/relatorios/relatorios-sienge.js"></script>
 
-<script src="./JS/relatorios/relatorios-eventos.js"></script>
+<script src="./JS/relatorios/relatorios-eventos.js?v=20261210-obras-autorizadas"></script>
 <script src="./JS/bdrMenuMobileAtivo.js?v=20260702-3"></script>
 </body>
 </html>

@@ -16,6 +16,15 @@
 (function(){
   const params=new URLSearchParams(location.search);
   if(params.get('atlas')==='1') document.documentElement.classList.add('atlas-embedded');
+  // Apenas uma previsão visual; nenhuma obra é selecionada nem autorizada aqui.
+  // A lista e os controles continuam bloqueados até a confirmação do servidor.
+  try{
+    const u=JSON.parse(localStorage.getItem('usuario_logado')||localStorage.getItem('usuarioLogado')||'null');
+    const ids=new Set(String(u?.obras_liberadas||'').split(/[;,|]/).map(x=>x.trim()).filter(x=>/^\d+$/.test(x)));
+    if(u?.obra_id) ids.add(String(u.obra_id));
+    if(u && Number(u.id)!==1 && ids.size===1)
+      document.documentElement.classList.add('atlas-previa-obra-unica');
+  }catch(_){}
 })();
 </script>
 <style>
@@ -78,8 +87,79 @@ html.atlas-embedded .bdr-main{
 <link href="./CSS/bdr-fix-menu-final.css?v=20260724-padrao-profissional-v1" rel="stylesheet"/>
 <link href="./CSS/atlas-topbar.css?v=20260724-padrao-profissional-v1" rel="stylesheet"/><link href="./CSS/patrimonio-lote.css?v=20260727-alinhamento-dinamico" rel="stylesheet"/>
 <link href="./CSS/patrimonio-etiquetas-lote.css?v=20261114-b1auto02" rel="stylesheet"/>
-<link href="./CSS/patrimonio.css?v=20260727-layout-final" rel="stylesheet"/>
+<link href="./CSS/patrimonio.css?v=20261210-obra-inicial" rel="stylesheet"/>
 <link href="./CSS/patrimonio-remessas.css" rel="stylesheet"/>
+<style>
+/* Revisão de transferência: dimensões compactas sem zoom, uma linha por patrimônio. */
+#atlasNovaRemessaModal .atlas-remessa-modal{width:min(760px,calc(100vw - 32px))!important;max-width:760px!important;max-height:min(88dvh,850px);padding:12px!important;box-sizing:border-box;overflow-y:auto;overflow-x:hidden;}
+#atlasNovaRemessaModal .atlas-remessa-head{align-items:center;gap:8px;padding-bottom:8px;margin-bottom:8px;}
+#atlasNovaRemessaModal .atlas-remessa-head h2{font-size:16px!important;line-height:1.2;margin:0;}
+#atlasNovaRemessaModal .atlas-remessa-head p{font-size:11px!important;line-height:1.35;margin:3px 0 0;}
+#atlasNovaRemessaModal .atlas-remessa-fechar{flex:0 0 30px;width:30px!important;height:30px!important;min-height:30px!important;padding:0!important;font-size:16px!important;line-height:1;display:grid;place-items:center;}
+#atlasNovaRemessaModal .atlas-remessa-grid{gap:8px;}
+#atlasNovaRemessaModal .atlas-remessa-grid>div{min-width:0;}
+#atlasNovaRemessaModal .atlas-remessa-grid label{font-size:11px!important;line-height:1.3;margin-bottom:3px;}
+#atlasNovaRemessaModal .atlas-remessa-grid input,#atlasNovaRemessaModal .atlas-remessa-grid select,#atlasNovaRemessaModal .atlas-remessa-grid textarea{font-family:inherit;font-size:13px!important;line-height:1.35;min-height:34px!important;padding:6px 9px!important;box-sizing:border-box;}
+#atlasNovaRemessaModal .atlas-remessa-grid input,#atlasNovaRemessaModal .atlas-remessa-grid select{height:34px!important;}
+#atlasNovaRemessaModal #atlasRemessaObs{height:48px!important;min-height:48px!important;resize:vertical;}
+#atlasNovaRemessaModal .atlas-remessa-itens-tools{display:flex!important;justify-content:space-between;flex-wrap:wrap;gap:5px;padding:7px 9px;}
+#atlasNovaRemessaModal .atlas-remessa-itens-tools strong,#atlasNovaRemessaModal .atlas-remessa-itens-tools span{font-size:11px!important;white-space:normal;overflow-wrap:normal;}
+#atlasNovaRemessaModal #atlasRemessaListaItens{display:block!important;grid-template-columns:none!important;max-height:208px;overflow:auto!important;overscroll-behavior:contain;padding:0!important;}
+#atlasNovaRemessaModal .atlas-transfer-tabela{display:block!important;min-width:590px;width:100%;box-sizing:border-box;padding:0!important;}
+#atlasNovaRemessaModal .atlas-transfer-cabecalho,#atlasNovaRemessaModal .atlas-transfer-linha{display:grid!important;grid-template-columns:18px 112px minmax(150px,1.25fr) minmax(125px,1fr) 76px!important;align-items:center;gap:7px;padding:6px 8px;min-height:32px;box-sizing:border-box;border-bottom:1px solid #e9edf2;}
+#atlasNovaRemessaModal .atlas-transfer-cabecalho{position:sticky;top:0;background:#f1f5f9;z-index:1;color:#475569;font-weight:750;font-size:11px;}
+#atlasNovaRemessaModal .atlas-transfer-linha:nth-child(odd){background:#f8fafc;}
+#atlasNovaRemessaModal .atlas-transfer-linha>*,#atlasNovaRemessaModal .atlas-transfer-cabecalho>*{min-width:0;white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis;word-break:normal!important;overflow-wrap:normal!important;font-size:11.5px!important;line-height:1.35;}
+#atlasNovaRemessaModal .atlas-transfer-codigo{color:#a01520;}
+#atlasNovaRemessaModal .atlas-transfer-check{color:#15803d;text-align:center;font-weight:800;}
+#atlasNovaRemessaModal .atlas-transfer-status{font-weight:700;color:#334155;}
+#atlasNovaRemessaModal .atlas-remessa-footer{position:sticky;bottom:-12px;background:white;z-index:3;flex-wrap:wrap;gap:8px;margin-top:8px;padding:8px 0 0;}
+#atlasNovaRemessaModal .atlas-remessa-footer>span{font-size:11px!important;line-height:1.35;flex:1 1 205px;}
+#atlasNovaRemessaModal .atlas-remessa-footer .atlas-remessa-btn{min-height:34px!important;padding:6px 9px!important;font-size:11px!important;line-height:1.25;}
+.atlas-transfer-picker[hidden],.atlas-transfer-picker-opcoes[hidden],.atlas-transfer-destino-confirmado[hidden]{display:none!important;}
+#modalBg .atlas-transfer-picker,#atlasNovaRemessaModal .atlas-transfer-picker{width:100%;min-width:0;box-sizing:border-box;}
+.atlas-transfer-picker-linha{display:flex;align-items:center;gap:4px;border:1px solid #cbd5e1;border-radius:8px;background:white;min-width:0;}
+#modalBg .atlas-transfer-picker-linha input,#atlasNovaRemessaModal .atlas-transfer-picker-linha input{flex:1;min-width:0;min-height:34px!important;height:34px!important;margin:0;border:0!important;background:transparent!important;padding:6px 9px!important;box-shadow:none!important;font-size:13px!important;font-family:inherit;}
+#modalBg .atlas-transfer-picker-linha button,#atlasNovaRemessaModal .atlas-transfer-picker-linha button{flex:0 0 34px;min-height:34px!important;padding:0!important;border:0;border-radius:7px;background:white;color:#475569;font-size:16px!important;cursor:pointer;}
+.atlas-transfer-picker-linha:focus-within{outline:2px solid #b5121b;outline-offset:1px;}
+.atlas-transfer-picker-opcoes{display:block;max-height:180px;overflow:auto;overscroll-behavior:contain;margin-top:5px;border:1px solid #cbd5e1;border-radius:8px;background:white;}
+#modalBg .atlas-transfer-picker-opcoes button,#atlasNovaRemessaModal .atlas-transfer-picker-opcoes button{display:block;width:100%;min-height:34px;padding:7px 9px;text-align:left;white-space:normal;overflow-wrap:break-word;background:white;color:#172033;border:0;border-bottom:1px solid #e9edf2;border-radius:0;font-size:13px!important;font-weight:500;cursor:pointer;}
+#modalBg .atlas-transfer-picker-opcoes button:hover,#atlasNovaRemessaModal .atlas-transfer-picker-opcoes button:hover,.atlas-transfer-picker-opcoes button:focus-visible,.atlas-transfer-picker-opcoes button[aria-selected="true"]{background:#fef2f2!important;color:#991b1b!important;}
+.atlas-transfer-picker-vazio{padding:9px;color:#64748b;font-size:12px;}
+#modalBg .atlas-transfer-destino-confirmado,#atlasNovaRemessaModal .atlas-transfer-destino-confirmado{margin-top:5px;padding:5px 8px;border-radius:7px;background:#f0fdf4;color:#166534;font-size:12px!important;font-weight:650;white-space:normal;overflow-wrap:break-word;line-height:1.4;}
+@media(min-width:761px) and (pointer:fine){#novaObraSelect.atlas-transfer-nativo,#atlasRemessaDestino.atlas-transfer-nativo{display:none!important;}}
+@media(min-width:901px) and (pointer:fine){
+  /* Detalhes: restaura o tamanho anterior e mantém as oito ações em duas linhas. */
+  #modalBg > .modal{width:min(720px,calc(100vw - 48px))!important;max-width:720px!important;box-sizing:border-box;}
+  #modalBg #observacaoMov{font-size:11.5px!important;font-family:inherit;line-height:1.38!important;}
+  #modalBg .atlas-transfer-picker-linha input,#modalBg .atlas-transfer-picker-opcoes button{font-size:11.5px!important;}
+  #modalBg > .modal > .acoes{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:7px!important;}
+  #modalBg > .modal > .acoes > button{min-width:0;max-width:100%;white-space:normal;}
+}
+@media(max-width:760px),(pointer:coarse){
+  #modalBg .atlas-transfer-picker,#atlasNovaRemessaModal .atlas-transfer-picker{display:none!important;}
+  #novaObraSelect.atlas-transfer-nativo,#atlasRemessaDestino.atlas-transfer-nativo{width:100%;max-width:100%;min-width:0;min-height:44px!important;height:44px!important;font-size:16px!important;box-sizing:border-box;}
+  #atlasNovaRemessaModal .atlas-remessa-grid input,#atlasNovaRemessaModal .atlas-remessa-grid select,#atlasNovaRemessaModal .atlas-remessa-grid textarea,#modalBg #observacaoMov{font-size:16px!important;min-height:44px!important;}
+  #atlasNovaRemessaModal #atlasRemessaObs{min-height:52px!important;height:52px!important;}
+  #atlasNovaRemessaModal .atlas-remessa-fechar{flex:0 0 44px;width:44px!important;height:44px!important;}
+  #atlasNovaRemessaModal .atlas-remessa-footer .atlas-remessa-btn{min-height:44px!important;font-size:13px!important;}
+  #atlasNovaRemessaModal .atlas-transfer-linha>*,#atlasNovaRemessaModal .atlas-transfer-cabecalho>*{font-size:13px!important;}
+  #atlasNovaRemessaModal .atlas-transfer-tabela{min-width:680px;}
+  #atlasNovaRemessaModal .atlas-transfer-cabecalho,#atlasNovaRemessaModal .atlas-transfer-linha{grid-template-columns:22px 128px minmax(180px,1.25fr) minmax(150px,1fr) 95px!important;min-height:36px;}
+}
+@media(max-width:760px){
+  #atlasNovaRemessaModal{padding:8px;}
+  #atlasNovaRemessaModal .atlas-remessa-modal{width:100%!important;max-width:100%!important;max-height:calc(100% - 16px);padding:12px!important;}
+  #atlasNovaRemessaModal .atlas-remessa-grid{grid-template-columns:minmax(0,1fr);gap:7px;}
+  #atlasNovaRemessaModal .atlas-remessa-head{margin-bottom:7px;padding-bottom:7px;}
+  #atlasNovaRemessaModal .atlas-remessa-head p{font-size:12px!important;line-height:1.25;}
+  #atlasNovaRemessaModal .atlas-remessa-itens-tools{padding:7px 9px;}
+  #atlasNovaRemessaModal .atlas-remessa-itens-tools span{display:none;}
+  #atlasNovaRemessaModal .atlas-remessa-itens-tools:after{content:"Deslize para ver as colunas";font-size:11px;color:#64748b;}
+  #atlasNovaRemessaModal .atlas-remessa-footer .atlas-remessa-acoes{width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);}
+  #atlasNovaRemessaModal #atlasRemessaListaItens{max-height:190px;}
+}
+</style>
 <script src="./JS/atlasDialog.js?v=20260724-padrao-profissional-v1"></script>
 
 <!-- =========================================================
@@ -95,14 +175,14 @@ html.atlas-embedded .bdr-main{
      Este endereço ficará fixo. Nas próximas atualizações,
      substitua somente o conteúdo do arquivo atlasAudio.js.
 ========================================================= -->
-<script src="./JS/atlasAudio/atlasAudio.js"></script>
+<script src="./JS/atlasAudio/atlasAudio.js?v=20261130-audio-opcional"></script>
 
 <!-- =========================================================
      CENTRAL DE NOTIFICAÇÕES
      O endereço também ficará fixo. Nas próximas atualizações,
      substitua somente o arquivo bdrNotificacoes.js.
 ========================================================= -->
-<script src="./JS/bdrNotificacoes.js?v=20261110-escopo-obra01"></script>
+<script src="./JS/bdrNotificacoes.js?v=20261204-sync-rp-shell"></script>
 <!-- Ícones profissionais do menu -->
 <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" rel="stylesheet"/>
 
@@ -171,13 +251,109 @@ html.atlas-embedded .bdr-main{
   font-size:11px!important;
   line-height:1.1!important;
 }
-/* Em trânsito: visual claro e distinto da Manutenção */
-.pat-status.status-EM-TRANSITO{
-  background:#fff7ed!important;
-  color:#c2410c!important;
-  border:1px solid #fdba74!important;
-  box-shadow:none!important;
+/* Status da linha selecionada: ação de lote, preservando as cores originais. */
+button.pat-status.atlas-status-lote-botao{
+  appearance:none; -webkit-appearance:none; cursor:pointer;
+  font-family:inherit; border:1px solid currentColor; max-width:100%;
+  display:inline-flex; align-items:center; justify-content:center; gap:5px;
+  min-height:24px; padding:4px 8px; border-radius:999px;
 }
+button.pat-status.atlas-status-lote-botao:hover:not(:disabled){filter:brightness(.92)}
+button.pat-status.atlas-status-lote-botao:focus-visible{outline:2px solid #2563eb;outline-offset:2px}
+button.pat-status.atlas-status-lote-botao:disabled{cursor:wait;opacity:.65}
+.atlas-status-lote-seta{flex:none;font-size:10px;line-height:1}
+/* Modal de status em lote — padrão visual Atlas. */
+#atlasStatusLoteDialog{
+  width:min(620px,calc(100vw - 24px));max-height:88vh;max-height:88dvh;
+  margin:auto;padding:0;box-sizing:border-box;overflow:auto;
+  background:#fff;color:#0f172a;border:1px solid #e2e8f0;
+  border-left:5px solid var(--bdr-red,#a4161a);border-radius:16px;
+  box-shadow:0 24px 70px rgba(15,23,42,.30);font-family:inherit;
+}
+#atlasStatusLoteDialog::backdrop{background:rgba(15,23,42,.48)}
+#atlasStatusLoteDialog .asl-head{display:flex;align-items:center;gap:12px;padding:18px 20px;background:linear-gradient(110deg,#fff5f5,#fff 80%);border-bottom:1px solid #e2e8f0}
+#atlasStatusLoteDialog .asl-icon{flex:none;width:40px;height:40px;display:grid;place-items:center;background:#fee2e2;border-radius:12px;color:#a4161a;font-size:23px;font-weight:900}
+#atlasStatusLoteDialog .asl-head-text{flex:1;min-width:0}
+#atlasStatusLoteDialog h2{margin:0 0 4px;color:#991b1b;font-size:19px;font-weight:900}
+#atlasStatusLoteDialog .asl-sub{font-size:12px;color:#64748b;font-weight:700;line-height:1.4}
+#atlasStatusLoteDialog .asl-close{flex:none;width:32px;height:32px;border:0;border-radius:9px;background:#f1f5f9;color:#475569;font-size:21px;cursor:pointer}
+#atlasStatusLoteDialog .asl-body{padding:18px 20px;display:grid;gap:15px}
+#atlasStatusLoteDialog .asl-summary{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#f8fafc;border:1px solid #e2e8f0;border-radius:11px;padding:12px}
+#atlasStatusLoteDialog .asl-count{font-size:25px;font-weight:900;line-height:1;color:#991b1b}
+#atlasStatusLoteDialog .asl-count-label{display:block;margin-top:4px;font-size:11px;color:#64748b;font-weight:800}
+#atlasStatusLoteDialog .asl-route{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto;font-weight:900;color:#94a3b8;font-size:15px}
+#atlasStatusLoteDialog .asl-pill{display:inline-flex;align-items:center;padding:5px 10px;border-radius:999px;font-size:11px;font-weight:900;white-space:nowrap}
+#atlasStatusLoteDialog .asl-pill[data-status="MANUTENCAO"]{background:#ffedd5;color:#9a3412}
+#atlasStatusLoteDialog .asl-pill[data-status="MISTO"]{background:#e2e8f0;color:#334155}
+#atlasStatusLoteDialog .asl-pill[data-status="ESTOQUE"]{background:#dcfce7;color:#166534}
+#atlasStatusLoteDialog .asl-pill[data-status="EM_USO"]{background:#dbeafe;color:#1d4ed8}
+#atlasStatusLoteDialog .asl-items{border:1px solid #e2e8f0;border-radius:11px;overflow:hidden}
+#atlasStatusLoteDialog .asl-items>summary{padding:11px 12px;background:#f8fafc;color:#334155;font-size:12px;font-weight:900;cursor:pointer}
+#atlasStatusLoteDialog .asl-groups{list-style:none;padding:0 12px;margin:0;max-height:144px;overflow:auto}
+#atlasStatusLoteDialog .asl-groups li{border-top:1px solid #f1f5f9;padding:8px 0;font-size:12px;color:#334155}
+#atlasStatusLoteDialog .asl-groups summary{cursor:pointer;font-weight:700}
+#atlasStatusLoteDialog .asl-codes{color:#64748b;font-size:11px;overflow-wrap:anywhere;padding:6px 0 0 12px}
+#atlasStatusLoteDialog .asl-field{display:grid;gap:6px;min-width:0}
+#atlasStatusLoteDialog [hidden]{display:none!important}
+#atlasStatusLoteDialog .asl-label,#atlasStatusLoteDialog legend{font-size:12px;font-weight:900;color:#334155}
+#atlasStatusLoteDialog .asl-status-options{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
+#atlasStatusLoteDialog .asl-status-option{min-width:0;min-height:38px;border:1px solid var(--asl-border);border-radius:9px;background:var(--asl-bg);color:var(--asl-fg);font:inherit;font-size:12px;font-weight:800;padding:7px 4px;cursor:pointer;white-space:nowrap}
+#atlasStatusLoteDialog .asl-status-option[data-status="EM_USO"]{--asl-bg:#eff6ff;--asl-fg:#1d4ed8;--asl-border:#bfdbfe;--asl-selected:#1d4ed8}
+#atlasStatusLoteDialog .asl-status-option[data-status="ESTOQUE"]{--asl-bg:#ecfdf5;--asl-fg:#166534;--asl-border:#bbf7d0;--asl-selected:#15803d}
+#atlasStatusLoteDialog .asl-status-option[data-status="MANUTENCAO"]{--asl-bg:#fff7ed;--asl-fg:#9a3412;--asl-border:#fed7aa;--asl-selected:#b45309}
+#atlasStatusLoteDialog .asl-status-option[data-status="BAIXADO"]{--asl-bg:#fef2f2;--asl-fg:#991b1b;--asl-border:#fecaca;--asl-selected:#b91c1c}
+#atlasStatusLoteDialog .asl-status-option[aria-pressed="true"]{background:var(--asl-selected);color:#fff;outline:2px solid var(--asl-selected);outline-offset:2px}
+#atlasStatusLoteDialog .asl-status-option:focus-visible{outline:2px solid #0f172a;outline-offset:2px}
+#atlasStatusLoteDialog .asl-pill[data-status="BAIXADO"]{background:#fee2e2;color:#991b1b}
+#atlasStatusLoteDialog .asl-modo{border:0;padding:0;margin:0;min-width:0}
+#atlasStatusLoteDialog .asl-modo legend{padding:0;margin-bottom:6px}
+#atlasStatusLoteDialog .asl-modo-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+#atlasStatusLoteDialog .asl-modo-grid label{display:flex;align-items:center;gap:7px;padding:8px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;cursor:pointer;line-height:1.3}
+#atlasStatusLoteDialog .asl-modo-grid label:has(input:checked){background:#dbeafe;border-color:#93c5fd;color:#1e40af}
+#atlasStatusLoteDialog .asl-modo-grid input{width:16px;height:16px;flex:none;accent-color:#2563eb;margin:0}
+#atlasStatusLoteDialog .asl-individual-lista{max-height:250px;overflow:auto;display:grid;gap:8px}
+#atlasStatusLoteDialog .asl-individual-item{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:9px;display:grid;gap:5px;min-width:0}
+#atlasStatusLoteDialog .asl-individual-item label{overflow-wrap:anywhere}
+#atlasStatusLoteDialog .asl-individual-item textarea{min-height:52px}
+#atlasStatusLoteDialog .asl-note{background:#eff6ff;border-radius:7px;padding:8px;color:#334155;line-height:1.4}
+#atlasStatusLoteDialog .asl-confirm.asl-baixa{background:#b91c1c;color:white}
+@media(max-width:540px){#atlasStatusLoteDialog .asl-status-options{grid-template-columns:repeat(2,minmax(0,1fr))}#atlasStatusLoteDialog .asl-status-option{min-height:44px}#atlasStatusLoteDialog select,#atlasStatusLoteDialog textarea{font-size:16px!important}#atlasStatusLoteDialog .asl-modo-grid label{min-height:44px}}
+#atlasStatusLoteDialog label{font-size:12px;font-weight:900;color:#334155}
+#atlasStatusLoteDialog select,#atlasStatusLoteDialog textarea{width:100%;box-sizing:border-box;border:1px solid #c7d9ee;border-radius:9px;background:#fff;color:#0f172a;font:inherit;font-size:13px;padding:10px;margin:0}
+#atlasStatusLoteDialog textarea{min-height:76px;resize:vertical}
+#atlasStatusLoteDialog select:focus,#atlasStatusLoteDialog textarea:focus{outline:2px solid #bfdbfe;outline-offset:1px}
+#atlasStatusLoteDialog .asl-help{font-size:11px;color:#64748b}
+#atlasStatusLoteDialog .asl-error{background:#fff7ed;border:1px solid #fed7aa;border-left:4px solid #ea580c;border-radius:9px;padding:11px 12px;color:#9a3412;font-size:12px;line-height:1.5;white-space:pre-line;overflow-wrap:anywhere;max-height:190px;overflow:auto}
+#atlasStatusLoteDialog .asl-error:empty{display:none}
+#atlasStatusLoteDialog .asl-footer{border-top:1px solid #e2e8f0;padding:13px 20px;display:flex;justify-content:flex-end;gap:9px;background:#f8fafc}
+#atlasStatusLoteDialog .asl-footer button{border:0;border-radius:9px;padding:10px 15px;min-height:36px;font:inherit;font-size:12px;font-weight:900;cursor:pointer}
+#atlasStatusLoteDialog .asl-cancel{background:#e2e8f0;color:#334155}
+#atlasStatusLoteDialog .asl-confirm{background:#239b8c;color:#fff}
+#atlasStatusLoteDialog button:disabled{opacity:.6;cursor:wait}
+@media(max-width:540px){
+  #atlasStatusLoteDialog .asl-head,#atlasStatusLoteDialog .asl-body,#atlasStatusLoteDialog .asl-footer{padding:13px}
+  #atlasStatusLoteDialog .asl-route{margin-left:0}
+  #atlasStatusLoteDialog .asl-footer button{flex:1}
+}
+/* Status patrimoniais — padrão único para desktop e celular. */
+.linha-patrimonio .pat-status.status-ESTOQUE,
+.linha-patrimonio .pat-status.status-EM-USO,
+.linha-patrimonio .pat-status.status-ANALISE-FISCAL,
+.linha-patrimonio .pat-status.status-AGUARDANDO-NFE,
+.linha-patrimonio .pat-status.status-AGUARDANDO-EXPEDICAO,
+.linha-patrimonio .pat-status.status-EM-TRANSITO,
+.linha-patrimonio .pat-status.status-MANUTENCAO,
+.linha-patrimonio .pat-status.status-BAIXADO,
+.linha-patrimonio .pat-status.status-RESERVADO{display:inline-flex!important;align-items:center!important;justify-content:center!important;box-sizing:border-box!important;visibility:visible!important;opacity:1!important;font-family:inherit!important;font-size:9px!important;font-weight:700!important;line-height:1.15!important;letter-spacing:0!important;text-transform:uppercase!important;min-height:20px!important;height:auto!important;padding:4px 9px!important;border:1px solid transparent!important;border-radius:999px!important;white-space:normal!important;text-align:center!important;box-shadow:none!important;color:#fff!important;}
+.linha-patrimonio .pat-status.status-ESTOQUE{background:#15803d!important;}
+.linha-patrimonio .pat-status.status-EM-USO{background:#2563eb!important;}
+.linha-patrimonio .pat-status.status-ANALISE-FISCAL{background:#b45309!important;}
+.linha-patrimonio .pat-status.status-AGUARDANDO-NFE{background:#a21caf!important;}
+.linha-patrimonio .pat-status.status-AGUARDANDO-EXPEDICAO{background:#be185d!important;}
+.linha-patrimonio .pat-status.status-EM-TRANSITO{background:#c2410c!important;}
+.linha-patrimonio .pat-status.status-MANUTENCAO{background:#927000!important;}
+.linha-patrimonio .pat-status.status-BAIXADO{background:#dc2626!important;}
+.linha-patrimonio .pat-status.status-RESERVADO{background:#64748b!important;}
 </style>
 
 <style>
@@ -317,32 +493,32 @@ html.atlas-embedded .bdr-main{
 </div>
 </div>
 </div>
-<div class="card" id="cardObraLancamento">
+<div class="card" id="cardObraLancamento" data-obras-pendentes="1">
 <h2>🏗 Obra de lançamento</h2>
 <div class="obra-lock-helper" id="obraLockHelper">
     🔓 Escolha a obra e confirme para lançar patrimônios nela.
   </div>
 <div class="lock-row">
 <div class="atlas-obra-combo" id="atlasObraCombo">
-<input aria-label="Pesquisar obra ou setor" autocomplete="off" id="obraBusca" placeholder="Digite o código ou nome da obra..." type="text"/>
-<button aria-label="Abrir lista de obras" class="atlas-obra-combo-seta" id="obraComboSeta" title="Abrir lista de obras" type="button">▼</button>
+<input aria-label="Pesquisar obra ou setor" autocomplete="off" id="obraBusca" placeholder="Confirmando obras autorizadas..." disabled type="text"/>
+<button aria-label="Abrir lista de obras" class="atlas-obra-combo-seta" id="obraComboSeta" disabled title="Abrir lista de obras" type="button">▼</button>
 <div class="atlas-obra-sugestoes" id="obraSugestoes" role="listbox"></div>
 <!-- Mantido internamente para preservar toda a lógica atual do sistema. -->
 <select aria-hidden="true" id="obraSelect" tabindex="-1">
 <option value="">Selecione a obra/setor</option>
 </select>
 </div>
-<button class="lock-btn lock-off" id="btnTravarObra" onclick="alternarTravaObra()">
+<button class="lock-btn lock-off" id="btnTravarObra" disabled onclick="alternarTravaObra()">
       ✅ Confirmar obra
     </button>
 </div>
 </div>
-<div class="card" id="cardEntradaPatrimonio">
+<div class="card" id="cardEntradaPatrimonio" inert>
 <h3>➕ Novo Patrimônio</h3>
 <div class="grid">
 <div class="atlas-autocomplete-wrap">
-<input autocomplete="off" id="nome_bem" onfocus="atlasAtualizarSugestoesPatrimonio()" oninput="atlasAtualizarSugestoesPatrimonio()" onkeydown="atlasTeclaSugestaoPatrimonio(event)" onblur="setTimeout(atlasFecharSugestoesPatrimonio,160)" placeholder="Nome do patrimônio. Ex.: Esmerilhadeira"/>
-<div class="atlas-sugestoes" id="atlasSugestoesPatrimonio"></div>
+<input autocomplete="off" id="nome_bem" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="atlasSugestoesPatrimonio" onclick="atlasAlternarSugestoesPatrimonio()" oninput="atlasAtualizarSugestoesPatrimonio()" onkeydown="atlasTeclaSugestaoPatrimonio(event)" onblur="atlasCompletarNcmPeloNomePatrimonio()" placeholder="Nome do patrimônio. Ex.: Esmerilhadeira"/>
+<div class="atlas-sugestoes" id="atlasSugestoesPatrimonio" role="listbox"></div>
 </div>
 <select id="tipo_item" onchange="mostrarCampos()">
 <option value="">Tipo do patrimônio</option>
@@ -394,8 +570,12 @@ html.atlas-embedded .bdr-main{
 <input id="codigo_antigo" onblur="validarDuplicidadeCampoPatrimonio('codigo_antigo')" placeholder="Código antigo / placa antiga / tag antiga"/>
 </div>
 <div aria-hidden="true" class="grid" id="camposFiscais">
-<input id="ncm" inputmode="numeric" maxlength="10" oninput="atlasMascaraNCM(this)" placeholder="NCM. Ex.: 84672999"/>
-<input id="numero_nfe" maxlength="30" placeholder="Número da NF-e. Ex.: 123456"/>
+<label class="atlas-fiscal-campo"><span>CNPJ do fornecedor</span><input id="fornecedor_cnpj" maxlength="24" autocomplete="off" autocapitalize="characters" spellcheck="false" oninput="atlasFiscalCnpjDigitado('')" onblur="atlasFiscalCnpjDigitado('')" placeholder="00.000.000/0000-00"/></label>
+<label class="atlas-fiscal-campo"><span>Nome do fornecedor</span><input id="fornecedor" maxlength="200" autocomplete="off" placeholder="Razão social"/><small id="fornecedor_status" class="atlas-fiscal-status" aria-live="polite" hidden></small></label>
+<label class="atlas-fiscal-campo"><span>Número da nota fiscal</span><input id="numero_nfe" maxlength="30" placeholder="Número da NF-e"/></label>
+<label class="atlas-fiscal-campo"><span>Data de emissão</span><input id="data_emissao_nfe" type="date" title="Data de emissão da NF-e"/></label>
+<label class="atlas-fiscal-campo"><span>NCM</span><input id="ncm" inputmode="numeric" maxlength="10" oninput="atlasMascaraNCM(this)" placeholder="NCM. Ex.: 84672999"/></label>
+<label class="atlas-fiscal-campo"><span>Chave de acesso da NF-e</span><input id="chave_nfe" autocapitalize="characters" maxlength="64" autocomplete="off" spellcheck="false" oninput="atlasFiscalChaveDigitada('')" onblur="atlasFiscalChaveDigitada('',true)" placeholder="44 caracteres (opcional)"/><small id="chave_nfe_status" class="atlas-fiscal-status" aria-live="polite" hidden></small></label>
 </div>
 <br/>
 <textarea id="observacao" placeholder="Observações do patrimônio..."></textarea>
@@ -452,10 +632,10 @@ html.atlas-embedded .bdr-main{
 <br/>
 <button class="btn-ok" id="btnGerarPatrimonio" onclick="gerarPatrimonio()">Gerar Patrimônio</button>
 </div>
-<div class="card">
+<div class="card" id="cardBuscaPatrimonio" inert>
 <h3>🔎 Localizar patrimônio</h3>
 <div class="grid">
-<input id="busca" name="atlas_busca_patrimonio" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" oninput="bdrResetPaginaPatrimonio(); renderizarPatrimonios()" placeholder="Pesquisar por PAT, nome, placa, série, obra, marca...">
+<input id="busca" name="atlas_busca_patrimonio" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" oninput="bdrAgendarBuscaPatrimonio()" placeholder="Pesquisar PAT, nome, placa, NF-e, CNPJ, fornecedor..." title="Pesquise também por chave de acesso da NF-e">
 <select id="filtroObra" onchange="bdrResetPaginaPatrimonio(); renderizarPatrimonios()">
 <option value="">Todas as obras/setores</option>
 </select>
@@ -464,10 +644,14 @@ html.atlas-embedded .bdr-main{
 <option value="ESTOQUE">Estoque</option>
 <option value="EM_USO">Em uso</option>
 <option value="EM_TRANSFERENCIA">Em transferência</option>
+<option value="ANALISE_FISCAL">Análise Fiscal</option>
+<option value="AGUARDANDO_NFE">Aguardando NF-e</option>
+<option value="AGUARDANDO_EXPEDICAO">Liberado</option>
+<option value="RESERVADO">Reservado</option>
 <option value="EM_TRANSITO">Em trânsito</option>
 <option value="MANUTENCAO">Manutenção</option>
 <option value="BAIXADO">Baixado</option>
-<option id="filtroStatusInativo" value="INATIVO" hidden>Inativos</option>
+<option id="filtroStatusInativo" value="INATIVO" hidden>Excluídos (auditoria)</option>
 </select>
 <select id="filtroTipo" onchange="bdrResetPaginaPatrimonio(); renderizarPatrimonios()">
 <option value="">Todos os tipos</option>
@@ -520,7 +704,7 @@ html.atlas-embedded .bdr-main{
 <button class="bdr-lote-cancelar" id="bdrBotaoCancelarSelecao" onclick="bdrCancelarSelecaoEtiquetas()" type="button">Cancelar</button>
 </div>
 </div>
-<div id="lista"></div>
+<div id="lista"><p role="status">Carregando patrimônios...</p></div>
 </div>
 
 
@@ -543,17 +727,14 @@ html.atlas-embedded .bdr-main{
 </div>
 <div aria-hidden="true" class="atlas-remessa-modal-bg" id="atlasNovaRemessaModal" onclick="if(event.target===this) AtlasPatrimonioRemessas.fechar('atlasNovaRemessaModal')">
 <div class="atlas-remessa-modal">
-<div class="atlas-remessa-head"><div><h2>↔ Nova Transferência Patrimonial</h2><p>Selecione destino e encaminhe os patrimônios para a Expedição.</p></div><button class="atlas-remessa-fechar" onclick="AtlasPatrimonioRemessas.fechar('atlasNovaRemessaModal')">✕</button></div>
+<div class="atlas-remessa-head"><div><h2>↔ Nova Transferência Patrimonial</h2><p>Selecione destino e encaminhe os patrimônios para a Expedição.</p></div><button type="button" class="atlas-remessa-fechar" aria-label="Fechar transferência" onclick="AtlasPatrimonioRemessas.fechar('atlasNovaRemessaModal')">✕</button></div>
 <div class="atlas-remessa-grid">
 <div><label>Código</label><input id="atlasRemessaCodigo" readonly></div>
 
 <div><label>Obra de origem</label><select id="atlasRemessaOrigem" disabled><option value="">Origem definida pelos itens selecionados</option></select></div>
-<div class="atlas-remessa-destino-campo"><label for="atlasRemessaDestinoBusca">Obra de destino</label>
-<select id="atlasRemessaDestino" class="atlas-remessa-select-valor" tabindex="-1" aria-hidden="true"><option value="">Selecione o destino</option></select>
-<div class="atlas-remessa-combo" id="atlasRemessaDestinoCombo">
-<input id="atlasRemessaDestinoBusca" type="text" autocomplete="off" role="combobox" aria-controls="atlasRemessaDestinoOpcoes" aria-expanded="false" aria-autocomplete="list" placeholder="Pesquisar código ou nome da obra...">
-<div id="atlasRemessaDestinoOpcoes" class="atlas-remessa-combo-opcoes" role="listbox" hidden></div>
-</div></div>
+<div class="wide atlas-remessa-destino-campo"><label for="atlasRemessaDestino">Obra de destino</label>
+<select id="atlasRemessaDestino"><option value="">Selecione o destino</option></select>
+</div>
 
 <div class="wide"><label>Observação</label><textarea id="atlasRemessaObs" placeholder="Motivo da transferência, referência ou observação..."></textarea></div>
 </div>
@@ -568,8 +749,13 @@ html.atlas-embedded .bdr-main{
 <button class="fechar" onclick="fecharModal()">X</button>
 <h2 id="modalTitulo">Patrimônio</h2>
 <div class="modal-info atlas-patrimonio-info-wrap">
-<button class="atlas-patrimonio-historico-btn" id="atlasBtnHistoricoPatrimonio" type="button" title="Ver histórico completo" aria-label="Ver histórico completo" onclick="abrirHistoricoPatrimonioAtual()"><svg class="atlas-patrimonio-historico-icone" viewBox="0 0 32 32" aria-hidden="true"><path d="M9 5h13a4 4 0 0 1 4 4v14H13a4 4 0 0 0-4 4V9a4 4 0 0 0-4-4h4Z"/><path d="M5 5a4 4 0 0 1 4 4v3H5a4 4 0 0 1 0-7Z"/><path d="M9 27a4 4 0 0 1 4-4h14a4 4 0 0 1-4 4H9Z"/><path d="M13 11h9M13 16h9"/></svg></button>
-<div id="modalInfo"></div>
+<div class="atlas-gal-pat-grid">
+  <div class="atlas-pat-dados-com-historico">
+    <div id="modalInfo"></div>
+    <button class="atlas-patrimonio-historico-btn" id="atlasBtnHistoricoPatrimonio" type="button" title="Ver histórico completo" aria-label="Ver histórico completo" onclick="abrirHistoricoPatrimonioAtual()"><svg class="atlas-patrimonio-historico-icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 2.64-6.36L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg></button>
+  </div>
+  <div id="atlasGaleriaPatrimonio"></div>
+</div>
 </div>
 
 <div id="atlasTransferenciaBloqueio" style="display:none;margin:10px 0;padding:11px 12px;border:1px solid #f59e0b;border-left:5px solid #f59e0b;border-radius:10px;background:#fffbeb;color:#78350f;font-size:12px;line-height:1.45;"></div>
@@ -578,7 +764,7 @@ html.atlas-embedded .bdr-main{
 <label><strong>Justificativa obrigatória da movimentação</strong></label>
 <textarea id="observacaoMov" placeholder="Ex: item enviado para manutenção, troca de setor, baixa por defeito..."></textarea>
 <br/><br/>
-<label>Transferir para outra obra/setor</label>
+<label for="novaObraSelect">Transferir para outra obra/setor</label>
 <select id="novaObraSelect">
 <option value="">Selecione nova obra/setor</option>
 </select>
@@ -655,8 +841,14 @@ html.atlas-embedded .bdr-main{
 <input id="edit_valor_bem" inputmode="decimal" onkeydown="atlasTeclaMoeda(event,this)" oninput="mascaraMoeda(this)" placeholder="Valor do bem Ex: 1.350,00"/>
 <input id="edit_codigo_antigo" placeholder="Código antigo"/>
 <div class="atlas-edicao-fiscal-titulo">Dados fiscais</div>
-<input id="edit_ncm" inputmode="numeric" maxlength="10" oninput="atlasMascaraNCM(this)" placeholder="NCM. Ex.: 84672999"/>
-<input id="edit_numero_nfe" maxlength="30" placeholder="Número da NF-e"/>
+<div class="atlas-fiscal-edicao">
+<label class="atlas-fiscal-campo"><span>CNPJ do fornecedor</span><input id="edit_fornecedor_cnpj" maxlength="24" autocomplete="off" autocapitalize="characters" spellcheck="false" oninput="atlasFiscalCnpjDigitado('edit_')" onblur="atlasFiscalCnpjDigitado('edit_')" placeholder="00.000.000/0000-00"/></label>
+<label class="atlas-fiscal-campo"><span>Nome do fornecedor</span><input id="edit_fornecedor" maxlength="200" autocomplete="off" placeholder="Razão social"/><small id="edit_fornecedor_status" class="atlas-fiscal-status" aria-live="polite" hidden></small></label>
+<label class="atlas-fiscal-campo"><span>Número da nota fiscal</span><input id="edit_numero_nfe" maxlength="30" placeholder="Número da NF-e"/></label>
+<label class="atlas-fiscal-campo"><span>Data de emissão</span><input id="edit_data_emissao_nfe" type="date" title="Data de emissão da NF-e"/></label>
+<label class="atlas-fiscal-campo"><span>NCM</span><input id="edit_ncm" inputmode="numeric" maxlength="10" oninput="atlasMascaraNCM(this)" placeholder="NCM. Ex.: 84672999"/></label>
+<label class="atlas-fiscal-campo"><span>Chave de acesso da NF-e</span><input id="edit_chave_nfe" autocapitalize="characters" maxlength="64" autocomplete="off" spellcheck="false" oninput="atlasFiscalChaveDigitada('edit_')" onblur="atlasFiscalChaveDigitada('edit_',true)" placeholder="44 caracteres (opcional)"/><small id="edit_chave_nfe_status" class="atlas-fiscal-status" aria-live="polite" hidden></small></label>
+</div>
 </div>
 <div class="grid" id="editCamposExtras" style="margin-top:8px;"></div>
 <br/>
@@ -770,12 +962,14 @@ html.atlas-embedded .bdr-main{
 <script src="./JS/offlineDB.js"></script>
 <script src="./JS/bdrSyncEngine.js"></script>
 <script src="./JS/bdrSyncCenter.js"></script>
-<script src="./JS/patrimonio/patrimonio-lote.js?v=20260727-alinhamento-dinamico"></script>
+<script src="./JS/patrimonio/patrimonio-lote.js?v=20261126-serie-sem-historico01"></script>
 <script src="./JS/patrimonio/patrimonio-etiquetas-lote.js?v=20261116-b1-reuso-shell01"></script>
-<script src="./JS/atlasGestorNotificacoes.js?v=20261110-escopo-obra01"></script>
+<script src="./JS/atlasGestorNotificacoes.js?v=20261202-transferencia-responsiva"></script>
 <script src="./JS/atlasWorkflow.js"></script>
-<script src="./JS/patrimonio/patrimonio.js?v=20261203-revisao-visual-bdr02"></script>
-<script src="./JS/patrimonio/patrimonio-remessas.js?v=20261110-escopo-obra01"></script>
+<script src="./JS/componentes/atlasGaleria.js?v=20261201-carga-paralela"></script>
+<script src="./JS/patrimonio/patrimonio.js?v=20261210-obra-inicial"></script>
+<script src="./JS/patrimonio/patrimonio-status-lote.js?v=20261204-multiobra"></script>
+<script src="./JS/patrimonio/patrimonio-remessas.js?v=20261204-retorno-rp"></script>
 <script src="./JS/patrimonio/patrimonio-etiqueta-individual.js?v=20261116-b1-referencia-git07"></script>
 <script src="./JS/bdrUppercase.js"></script>
 <script src="./JS/patrimonio/patrimonio-permissoes.js?v=20260725-v1"></script>

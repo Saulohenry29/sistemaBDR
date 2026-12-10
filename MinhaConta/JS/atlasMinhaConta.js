@@ -17,80 +17,227 @@
   function obraIds(u){const ids=[],p=Number(u?.obra_id);if(Number.isFinite(p)&&p>0)ids.push(p);let a=u?.obras_liberadas;if(typeof a==="string")a=a.split(/[,;|]/);if(!Array.isArray(a))a=a?[a]:[];a.map(x=>Number(String(x??"").trim())).filter(x=>Number.isFinite(x)&&x>0).forEach(x=>ids.push(x));return[...new Set(ids)]}
   function nomeObra(id){const o=obras.find(x=>String(x.id)===String(id));return o?`${o.codigo_obra||""}${o.codigo_obra?" - ":""}${o.nome||"Obra"}`:`Obra ${id}`}
   function mensagem(t,erro=false){const el=$("#accountMessage");if(!el)return;el.textContent=t;el.classList.toggle("error",erro);el.hidden=false;clearTimeout(mensagem.timer);mensagem.timer=setTimeout(()=>el.hidden=true,3200)}
-  async function carregarUsuarioAtual(){const local=usuarioLocal();if(!local?.id){parent.location.replace("../login.html");return false}usuario=local;if(db()&&navigator.onLine){const {data,error}=await db().from("usuarios_sistema").select("id,nome,usuario,email,perfil,perfil_rapido,empresa_id,obra_id,obras_liberadas,permissoes,ativo,ultimo_acesso,foto_url").eq("id",local.id).maybeSingle();if(!error&&data){usuario={...local,...data};setUsuarioLocal(usuario)}}permissoesOriginais=new Set(listaPermissoes(usuario.permissoes));return true}
+  async function carregarUsuarioAtual(){const local=usuarioLocal();if(!local?.id){parent.location.replace("../login.html");return false}usuario=local;if(db()&&navigator.onLine){const {data,error}=await db().from("usuarios_sistema").select("id,nome,usuario,email,perfil,perfil_rapido,empresa_id,obra_id,obras_liberadas,permissoes,ativo,foto_url").eq("id",local.id).maybeSingle();if(!error&&data){usuario={...local,...data};setUsuarioLocal(usuario)}}permissoesOriginais=new Set(listaPermissoes(usuario.permissoes));return true}
   async function carregarObras(){if(!db()||!navigator.onLine)return;const {data,error}=await db().from("obras").select("id,codigo_obra,nome").order("codigo_obra",{ascending:true});if(!error)obras=data||[]}
   function renderAvatar(){const box=$("#accountAvatar"),url=avatarUrl(usuario?.foto_url);box.innerHTML="";if(url){const img=document.createElement("img");img.src=url;img.alt="Foto do perfil";img.referrerPolicy="no-referrer";img.onerror=()=>{box.innerHTML=`<span>${esc(iniciais(usuario?.nome))}</span>`};box.appendChild(img)}else box.innerHTML=`<span>${esc(iniciais(usuario?.nome))}</span>`}
   function renderDados(){const nome=usuario?.nome||usuario?.usuario||"Usuário";$("#accountName").textContent=nome;$("#accountLogin").textContent=usuario?.usuario?`@${usuario.usuario}`:"Conta Atlas";$("#accountStatus").textContent=usuario?.ativo===false?"INATIVO":"ATIVO";$("#profileEmail").textContent=usuario?.email||"-";$("#profileRole").textContent=usuario?.perfil||"-";$("#fieldNome").textContent=nome;$("#fieldUsuario").textContent=usuario?.usuario||"-";$("#fieldEmail").textContent=usuario?.email||"-";$("#fieldPerfil").textContent=usuario?.perfil||"-";$("#fieldObra").textContent=usuario?.obra_id?nomeObra(usuario.obra_id):"Nenhuma obra principal";renderAvatar()}
   function renderNotificacoes(){const box=$("#notifOptions");box.innerHTML=NOTIFICACOES_EDITAVEIS.map(([p,t,d])=>`<label class="notif-option"><span><strong>${esc(t)}</strong><small>${esc(d)}</small></span><input type="checkbox" data-notif="${p}" ${permissoesOriginais.has(p)?"checked":""}></label>`).join("");const modo=MODOS.find(x=>permissoesOriginais.has(x))||"NOTIF_MODO_SOM";const r=$(`input[name="notifMode"][value="${modo}"]`);if(r)r.checked=true;$$('[data-notif],input[name="notifMode"]').forEach(el=>el.addEventListener("change",()=>{alterado=true;$("#saveInfo").textContent="Alterações ainda não salvas."}))}
-  // Preferência local isolada por usuário; nenhuma alteração no fluxo convencional de impressão.
+
+  // Usar a mesma central do shell quando presente, inclusive para liberar áudio
+  // depois do clique em Salvar. Fora do shell, utiliza o motor desta página.
+  function motorAudio(){try{const m=global.parent!==global?global.parent.AtlasAudio:null;if(m?.testar)return m;}catch(_){}return global.AtlasAudio;}
+  function atualizarModoAudio(){
+    const modo=motorAudio()?.modoAvisos?.()||"SOM",info=$("#audioModeInfo");
+    info.textContent=modo==="SOM"
+      ?"Modo Som e aviso ativo. Os controles abaixo definem quais sons tocam."
+      :"O modo "+(modo==="SILENCIOSO"?"Silencioso":"Apenas aviso")+" bloqueia os sons de avisos recebidos. Para ouvi-los automaticamente, salve Som e aviso acima. A prévia continua disponível.";
+    info.classList.toggle("audio-mode-muted",modo!=="SOM");
+  }
+  function renderAudio(){
+    const p=motorAudio()?.preferencias?.()||{};
+    $$('[data-audio-pref]').forEach(el=>el.checked=p[el.dataset.audioPref]===true);
+    atualizarModoAudio();
+  }
+  function salvarAudio(evento){
+    const motor=motorAudio(),p={};$$('[data-audio-pref]').forEach(el=>p[el.dataset.audioPref]=el.checked);
+    if(motor?.salvarPreferencias?.(p)!==true){mensagem("Não foi possível salvar as preferências de áudio.",true);return;}
+    void motor.liberar?.(evento);
+    atualizarModoAudio();
+    $("#audioSaveInfo").textContent="Preferências salvas neste navegador.";
+    mensagem("Preferências de áudio salvas.");
+  }
+  let previewPending=false;
+  async function ouvirAudio(evento){
+    if(previewPending)return;
+    const botao=evento.currentTarget,motor=motorAudio();
+    previewPending=true;botao.disabled=true;
+    try{
+      const ok=await motor?.testar?.(botao.dataset.audioTest,evento);
+      if(!ok)mensagem("Não foi possível reproduzir. Confira o volume e clique novamente.",true);
+    }catch(_){mensagem("Não foi possível reproduzir o áudio.",true);}
+    finally{previewPending=false;botao.disabled=false;}
+  }
+  // Impressora preferida: escolha local por usuário, sem mudanças no banco.
+  // O botão principal usa o driver já carregado pelo shell Atlas.
+  // O botão alternativo preserva a conexão direta de teste anterior.
   let impressoraBLE=null;
-  function chaveImpressora(){return `atlas:impressora:${String(usuario?.id||"")}`}
+  let conectandoImpressora=false;
+  let conexaoAtlasConfirmada=false;
+  let tokenAlternativa=0;
+
+  const B1_SERVICO="e7810a71-73ae-499d-8c15-faa9aef0c3f2";
+  const B1_CARACTERISTICA="bef8d6c9-9c21-4c9e-b632-bd58c1009f9f";
+  const B1_MODELO={name_prefixes:["B1"],task:"b1",density:3,label_type:1,speed:1};
+
+  function chaveImpressora(){return "atlas:impressora:"+String(usuario?.id||"")}
   function impressoraSelecionada(){return $('input[name="accountPrinter"]:checked')?.value||"sistema"}
+  function obterDriverB1(){
+    try{
+      const principal=global.top;
+      if(principal&&principal!==global&&
+         principal.location.origin===global.location.origin&&
+         principal.document?.getElementById("atlasFrameWrap")){
+        return principal.Niimbot||null;
+      }
+    }catch(e){console.warn("Atlas Minha Conta: shell Bluetooth inacessível",e)}
+    return global.Niimbot||null;
+  }
+  function guardarPreferenciaB1(){
+    if(!usuario?.id)return;
+    try{
+      localStorage.setItem(chaveImpressora(),"niimbot-b1");
+      const info=$("#printerSaveInfo");
+      if(info)info.textContent="NIIMBOT B1 salva como preferência neste aparelho.";
+    }catch(e){console.warn("Atlas Minha Conta: preferência não pôde ser gravada",e)}
+  }
   function renderImpressora(){
     if(!usuario?.id)return;
     let valor="sistema";
     try{if(localStorage.getItem(chaveImpressora())==="niimbot-b1")valor="niimbot-b1"}catch(_){}
-    const radio=$(`input[name="accountPrinter"][value="${valor}"]`);
+    const radio=$('input[name="accountPrinter"][value="'+valor+'"]');
     if(radio)radio.checked=true;
     atualizarDetalhesImpressora();
   }
   function atualizarEstadoBLE(){
-    const status=$("#printerStatus"),info=$("#printerConnectionInfo"),connect=$("#btnConnectPrinter"),disconnect=$("#btnDisconnectPrinter");
-    if(!status||!info||!connect||!disconnect)return;
+    const status=$("#printerStatus"),info=$("#printerConnectionInfo");
+    const principal=$("#btnConnectPrinter"),alternativo=$("#btnConnectPrinterAlternative");
+    const desligar=$("#btnDisconnectPrinter");
+    if(!status||!info||!principal||!alternativo||!desligar)return;
     const b1=impressoraSelecionada()==="niimbot-b1";
-    const conectada=Boolean(impressoraBLE?.gatt?.connected);
-    status.className=`printer-status${conectada&&b1?" connected":""}`;
-    status.textContent=!b1?"Impressão padrão":conectada?"Bluetooth conectado":"Bluetooth desconectado";
-    info.textContent=conectada?`${impressoraBLE.name||"NIIMBOT B1"} conectada neste navegador. Impressão individual disponível na tela de patrimônio.`:"Impressora desconectada. Conecte a B1 para validar o Bluetooth.";
-    connect.hidden=conectada;disconnect.hidden=!conectada;
+    const alternativaAtiva=Boolean(impressoraBLE?.gatt?.connected);
+    const reconhecidaNoDriver=Boolean(obterDriverB1()?.printer);
+    const sessaoAtlas=conexaoAtlasConfirmada;
+    const algum=alternativaAtiva||sessaoAtlas;
+    status.className="printer-status"+(algum&&b1?" connected":"");
+    if(!b1){
+      status.textContent="Impressão padrão";
+    }else if(sessaoAtlas){
+      status.textContent="B1 conectada pelo Atlas";
+    }else if(alternativaAtiva){
+      status.textContent="Bluetooth alternativo ativo";
+    }else if(reconhecidaNoDriver){
+      status.textContent="B1 reconhecida pelo Atlas";
+    }else{
+      status.textContent="Bluetooth desconectado";
+    }
+    info.textContent=sessaoAtlas
+      ?"A conexão foi iniciada pelo Atlas. Patrimônio pode reutilizá-la enquanto o Bluetooth permanecer ativo."
+      :alternativaAtiva
+        ?"Modo alternativo: conexão de teste. Ao sair de Minha Conta, ela será liberada para não bloquear Patrimônio."
+        :reconhecidaNoDriver
+          ?"A impressora já foi reconhecida pelo Atlas nesta sessão. Conecte novamente se o Bluetooth tiver caído."
+          :"Escolha um dos métodos de conexão. No iPhone, use o navegador Bluefy.";
+    principal.hidden=false;
+    alternativo.hidden=false;
+    principal.disabled=conectandoImpressora||alternativaAtiva;
+    alternativo.disabled=conectandoImpressora||sessaoAtlas;
+    desligar.hidden=!algum&&!reconhecidaNoDriver;
+    desligar.disabled=conectandoImpressora;
   }
   function atualizarDetalhesImpressora(){
-    const details=$("#accountPrinterDetails");if(details)details.hidden=impressoraSelecionada()!=="niimbot-b1";
+    const details=$("#accountPrinterDetails");
+    if(details)details.hidden=impressoraSelecionada()!=="niimbot-b1";
     atualizarEstadoBLE();
   }
-  // A B1 precisa ter seu serviço GATT autorizado no seletor Web Bluetooth.
-  // Uma conexão só é considerada pronta após abrir serviço e característica.
-  const B1_SERVICO="e7810a71-73ae-499d-8c15-faa9aef0c3f2";
-  const B1_CARACTERISTICA="bef8d6c9-9c21-4c9e-b632-bd58c1009f9f";
-  let conectandoImpressora=false;
+  // Opção principal: o mesmo objeto NIIMBOT que imprime etiquetas no Patrimônio.
+  // O connect() é chamado imediatamente no clique, preservando a ativação BLE.
   async function conectarImpressora(){
-    const btn=$("#btnConnectPrinter");
     if(conectandoImpressora)return;
-    if(!navigator.bluetooth?.requestDevice){mensagem("Bluetooth Web indisponível neste navegador. No iPhone, utilize o Bluefy.",true);return}
+    if(impressoraBLE?.gatt?.connected){
+      mensagem("Desconecte o modo alternativo antes de conectar pelo Atlas.",true);
+      return;
+    }
+    const api=obterDriverB1();
+    if(!api?.isSupported?.()){
+      mensagem("Bluetooth do Atlas indisponível. Abra o Atlas pelo Bluefy no iPhone ou tente a conexão alternativa.",true);
+      return;
+    }
+    conectandoImpressora=true;
+    atualizarEstadoBLE();
+    try{
+      await api.connect(B1_MODELO);
+      conexaoAtlasConfirmada=true;
+      guardarPreferenciaB1();
+      mensagem("B1 conectada pelo Atlas. Você já pode imprimir no Patrimônio.");
+    }catch(e){
+      conexaoAtlasConfirmada=false;
+      mensagem(e?.name==="NotFoundError"||e?.name==="NotAllowedError"
+        ?"Seleção Bluetooth cancelada ou não permitida. Tente novamente ou utilize o modo alternativo."
+        :"Falha na conexão pelo Atlas: "+String(e?.message||e)+". Você pode tentar o modo alternativo.",true);
+    }finally{
+      conectandoImpressora=false;
+      atualizarEstadoBLE();
+    }
+  }
+  // Plano B: preserva a conexão Web Bluetooth direta anterior, independente
+  // do driver de impressão. É um teste; o Atlas usa sua própria sessão para imprimir.
+  async function conectarImpressoraAlternativa(){
+    if(conectandoImpressora)return;
+    if(conexaoAtlasConfirmada){
+      mensagem("A B1 já foi conectada pelo Atlas. Desconecte antes de testar o modo alternativo.",true);
+      return;
+    }
+    if(!navigator.bluetooth?.requestDevice){
+      mensagem("Bluetooth Web indisponível. No iPhone, abra o Atlas pelo Bluefy.",true);
+      return;
+    }
     if(impressoraBLE?.gatt?.connected){atualizarEstadoBLE();return}
     conectandoImpressora=true;
-    if(btn)btn.disabled=true;
+    const tentativa=++tokenAlternativa;
+    atualizarEstadoBLE();
     let device=null;
     try{
       device=await navigator.bluetooth.requestDevice({
         filters:[{namePrefix:"B1"},{namePrefix:"NIIMBOT"}],
         optionalServices:[B1_SERVICO]
       });
+      if(tentativa!==tokenAlternativa)return;
       const servidor=await device.gatt.connect();
       const servico=await servidor.getPrimaryService(B1_SERVICO);
       await servico.getCharacteristic(B1_CARACTERISTICA);
+      if(tentativa!==tokenAlternativa)return;
       if(impressoraBLE&&impressoraBLE!==device){
         impressoraBLE.removeEventListener("gattserverdisconnected",atualizarEstadoBLE);
       }
       impressoraBLE=device;
       impressoraBLE.addEventListener("gattserverdisconnected",atualizarEstadoBLE);
-      atualizarEstadoBLE();
-      mensagem("NIIMBOT B1 conectada e serviço Bluetooth disponível.");
+      guardarPreferenciaB1();
+      mensagem("Conexão alternativa validada. Para imprimir, use a conexão do Atlas no Patrimônio.");
     }catch(e){
-      if(device?.gatt?.connected)device.gatt.disconnect();
-      impressoraBLE=null;
-      atualizarEstadoBLE();
-      mensagem(e?.name==="NotFoundError"?"Seleção cancelada. Você pode tentar conectar novamente.":`Falha na conexão Bluetooth: ${e?.message||e?.name||"erro desconhecido"}. Tente novamente.`,true);
+      if(tentativa===tokenAlternativa){
+        mensagem(e?.name==="NotFoundError"
+          ?"Seleção cancelada. Você pode tentar novamente."
+          :"Falha na conexão alternativa: "+String(e?.message||e),true);
+      }
     }finally{
-      conectandoImpressora=false;
-      if(btn)btn.disabled=false;
+      if(device!==impressoraBLE&&device?.gatt?.connected){
+        try{device.gatt.disconnect()}catch(_){}
+      }
+      if(tentativa===tokenAlternativa)conectandoImpressora=false;
       atualizarEstadoBLE();
     }
   }
-  function desconectarImpressora(){
-    if(impressoraBLE?.gatt?.connected)impressoraBLE.gatt.disconnect();
-    impressoraBLE=null;
+  function liberarConexaoAlternativa(){
+    tokenAlternativa++;
+    if(impressoraBLE){
+      try{impressoraBLE.removeEventListener("gattserverdisconnected",atualizarEstadoBLE)}catch(_){}
+      try{if(impressoraBLE.gatt?.connected)impressoraBLE.gatt.disconnect()}catch(_){}
+      impressoraBLE=null;
+    }
+    conectandoImpressora=false;
     atualizarEstadoBLE();
+  }
+  function desconectarImpressora(){
+    if(conectandoImpressora)return;
+    liberarConexaoAlternativa();
+    const api=obterDriverB1();
+    if(api?.disconnect){
+      try{Promise.resolve(api.disconnect()).catch(e=>console.warn("Atlas Minha Conta: desconexão BLE",e))}
+      catch(e){console.warn("Atlas Minha Conta: desconexão BLE",e)}
+    }
+    conexaoAtlasConfirmada=false;
+    atualizarEstadoBLE();
+    mensagem("Bluetooth desconectado. A preferência da impressora permanece salva.");
   }
   function salvarImpressora(){
     if(!usuario?.id)return mensagem("Entre na sua conta para salvar a impressora.",true);
@@ -156,7 +303,7 @@
     return new File([blob],"avatar.webp",{type:"image/webp"});
   }
   async function enviarAvatar(arquivo){if(!arquivo)return;const btn=$("#btnSalvarAvatar"),btnTexto=$("#btnAlterarFotoTexto");if(btn)btn.disabled=true;if(btnTexto)btnTexto.disabled=true;try{const {data:{session},error}=await db().auth.getSession();if(error||!session)throw new Error("Sua sessão segura expirou. Entre novamente.");const form=new FormData();form.append("avatar",arquivo);const resp=await fetch(`${FILES_BASE}/api/avatars`,{method:"POST",headers:{Authorization:`Bearer ${session.access_token}`},body:form});const result=await resp.json();if(!resp.ok||!result?.user?.foto_url)throw new Error(result?.error||"Não foi possível atualizar a foto.");usuario={...usuario,foto_url:result.user.foto_url};setUsuarioLocal(usuario);renderAvatar();fecharEditorAvatar();mensagem("Foto do perfil atualizada.")}catch(e){mensagem(e?.message||"Não foi possível atualizar a foto.",true)}finally{if(btn)btn.disabled=false;if(btnTexto)btnTexto.disabled=false}}
-  async function salvarPreferencias(){if(!usuario?.id||!db()){mensagem("Não foi possível acessar o banco de dados.",true);return}const btn=$("#btnSalvarPreferencias");btn.disabled=true;try{const editaveis=new Set([...NOTIFICACOES_EDITAVEIS.map(x=>x[0]),...MODOS]),novas=new Set([...permissoesOriginais].filter(x=>!editaveis.has(x)));$$('[data-notif]').forEach(el=>{if(el.checked)novas.add(el.dataset.notif)});const modo=$("input[name='notifMode']:checked")?.value||"NOTIF_MODO_SOM";MODOS.forEach(x=>novas.delete(x));novas.add(modo);novas.add("RECEBER_NOTIFICACOES");const permissoes=[...novas].join(",");const {data,error}=await db().rpc("atualizar_minhas_preferencias",{p_permissoes:permissoes});if(error)throw error;const retorno=Array.isArray(data)?data[0]:data;usuario={...usuario,permissoes:retorno?.permissoes||permissoes};permissoesOriginais=new Set(listaPermissoes(usuario.permissoes));setUsuarioLocal(usuario);alterado=false;$("#saveInfo").textContent="Preferências salvas.";mensagem("Preferências de notificação salvas.")}catch(e){mensagem(e?.message||"Não foi possível salvar as preferências.",true)}finally{btn.disabled=false}}
+  async function salvarPreferencias(){if(!usuario?.id||!db()){mensagem("Não foi possível acessar o banco de dados.",true);return}const btn=$("#btnSalvarPreferencias");btn.disabled=true;try{const editaveis=new Set([...NOTIFICACOES_EDITAVEIS.map(x=>x[0]),...MODOS]),novas=new Set([...permissoesOriginais].filter(x=>!editaveis.has(x)));$$('[data-notif]').forEach(el=>{if(el.checked)novas.add(el.dataset.notif)});const modo=$("input[name='notifMode']:checked")?.value||"NOTIF_MODO_SOM";MODOS.forEach(x=>novas.delete(x));novas.add(modo);novas.add("RECEBER_NOTIFICACOES");const permissoes=[...novas].join(",");const {data,error}=await db().rpc("atualizar_minhas_preferencias",{p_permissoes:permissoes});if(error)throw error;const retorno=Array.isArray(data)?data[0]:data;usuario={...usuario,permissoes:retorno?.permissoes||permissoes};permissoesOriginais=new Set(listaPermissoes(usuario.permissoes));setUsuarioLocal(usuario);atualizarModoAudio();void motorAudio()?.liberar?.();alterado=false;$("#saveInfo").textContent="Preferências salvas.";mensagem("Preferências de notificação salvas.")}catch(e){mensagem(e?.message||"Não foi possível salvar as preferências.",true)}finally{btn.disabled=false}}
   function eventos(){
     const abrir=()=>$("#avatarInput")?.click();
     $("#btnAlterarFoto")?.addEventListener("click",abrir);$("#btnAlterarFotoTexto")?.addEventListener("click",abrir);
@@ -169,13 +316,15 @@
     crop?.addEventListener("pointermove",e=>{if(!avatarEdicao?.arrastando)return;avatarEdicao.x+=e.clientX-avatarEdicao.px;avatarEdicao.y+=e.clientY-avatarEdicao.py;avatarEdicao.px=e.clientX;avatarEdicao.py=e.clientY;limitarCropAvatar();atualizarCropAvatar()});
     const soltar=e=>{if(!avatarEdicao)return;avatarEdicao.arrastando=false;crop?.classList.remove("dragging");try{if(e?.pointerId!=null&&crop?.hasPointerCapture(e.pointerId))crop.releasePointerCapture(e.pointerId)}catch(_){}};
     crop?.addEventListener("pointerup",soltar);crop?.addEventListener("pointercancel",soltar);
-    // A shell mantém os módulos em iframes vivos. Ao sair de Minha conta,
-    // libera a conexão de TESTE para que Patrimônio possa abrir a sessão de impressão.
-    global.addEventListener("atlas:desativar",desconectarImpressora);
+    // Preserva a conexão do Atlas entre módulos; libera apenas o modo alternativo.
+    global.addEventListener("atlas:desativar",liberarConexaoAlternativa);
     $("#btnSalvarAvatar")?.addEventListener("click",async()=>{try{await enviarAvatar(await gerarAvatarRecortado())}catch(e){mensagem(e?.message||"Não foi possível preparar a foto.",true)}});
     global.addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("#avatarEditor")?.hidden)fecharEditorAvatar()});
-    $("#btnTrocarSenha")?.addEventListener("click",()=>parent.location.href="../alterar-senha.html");$("#btnSalvarPreferencias")?.addEventListener("click",salvarPreferencias);$$(`input[name="accountPrinter"]`).forEach(r=>r.addEventListener("change",()=>{$("#printerSaveInfo").textContent="Preferência ainda não salva.";atualizarDetalhesImpressora()}));$("#btnConnectPrinter")?.addEventListener("click",conectarImpressora);$("#btnDisconnectPrinter")?.addEventListener("click",desconectarImpressora);$("#btnSavePrinter")?.addEventListener("click",salvarImpressora);$("#btnToggleWorks")?.addEventListener("click",()=>{const c=$("#worksContent"),b=$("#btnToggleWorks");c.hidden=!c.hidden;b.classList.toggle("open",!c.hidden)});$("#worksSearch")?.addEventListener("input",e=>renderObras(e.target.value));global.addEventListener("beforeunload",e=>{if(alterado){e.preventDefault();e.returnValue=""}})
+    $("#btnSalvarAudio")?.addEventListener("click",salvarAudio);
+    $$("[data-audio-test]").forEach(el=>el.addEventListener("click",ouvirAudio));
+    $$('[data-audio-pref]').forEach(el=>el.addEventListener("change",()=>{$("#audioSaveInfo").textContent="Preferências ainda não salvas.";}));
+    $("#btnTrocarSenha")?.addEventListener("click",()=>parent.location.href="../alterar-senha.html");$("#btnSalvarPreferencias")?.addEventListener("click",salvarPreferencias);$$(`input[name="accountPrinter"]`).forEach(r=>r.addEventListener("change",()=>{$("#printerSaveInfo").textContent="Preferência ainda não salva.";atualizarDetalhesImpressora()}));$("#btnConnectPrinter")?.addEventListener("click",conectarImpressora);$("#btnConnectPrinterAlternative")?.addEventListener("click",conectarImpressoraAlternativa);$("#btnDisconnectPrinter")?.addEventListener("click",desconectarImpressora);$("#btnSavePrinter")?.addEventListener("click",salvarImpressora);$("#btnToggleWorks")?.addEventListener("click",()=>{const c=$("#worksContent"),b=$("#btnToggleWorks");c.hidden=!c.hidden;b.classList.toggle("open",!c.hidden)});$("#worksSearch")?.addEventListener("input",e=>renderObras(e.target.value));global.addEventListener("beforeunload",e=>{if(alterado){e.preventDefault();e.returnValue=""}})
   }
-  async function iniciar(){if(!await carregarUsuarioAtual())return;await carregarObras();renderDados();renderNotificacoes();renderImpressora();renderObras();eventos()}
+  async function iniciar(){if(!await carregarUsuarioAtual())return;await carregarObras();renderDados();renderNotificacoes();renderAudio();renderImpressora();renderObras();eventos()}
   global.AtlasMinhaConta={iniciar,salvarPreferencias};if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",iniciar);else iniciar();
 })(window);

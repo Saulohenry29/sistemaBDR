@@ -54,7 +54,7 @@ function exigirPermissaoRelatoriosBDR(permissao, mensagem){
 function aplicarPermissoesRelatoriosBDR(){
   document.querySelectorAll("[data-permissao]").forEach(el => {
     const permissao = el.getAttribute("data-permissao");
-    const pode = temPermissaoRelatoriosBDR(permissao);
+    const pode = temPermissaoRelatoriosBDR(permissao) && (permissao !== "RELATORIOS_AUTOMATIZAR" || ["RELATORIOS_VER","RELATORIOS_EXPORTAR","VALORES_VER"].every(p=>temPermissaoRelatoriosBDR(p)));
     el.hidden = !pode;
     el.style.display = pode ? "" : "none";
     el.dataset.bdrSemPermissao = pode ? "NAO" : "SIM";
@@ -99,129 +99,120 @@ function nomePatrimonio(id){
   return p ? `${p.nome_bem || "-"} | ${p.codigo_qr || "-"}` : "ID " + id;
 }
 
-async function carregarDados(){
-
-  if(!aplicarPermissoesRelatoriosBDR()) return;
-
-  if(!db()){
-    alert("Supabase não carregado.");
-    return;
-  }
-
-  // Resolver vínculos ANTES de baixar patrimônios; não usar permissão de perfil
-  // nem obras_liberadas para ampliar o escopo. É filtro de consulta, não RLS.
-  const usuario=usuarioAtualRelatoriosBDR();
-  const eOwnerRelatorio=Number(usuario?.id)===1 && usuario?.owner_sistema===true;
-  let idsPermitidos=new Set();
-  if(!eOwnerRelatorio){
-    const {data:vinculos,error}=await db().from('usuario_obras')
-      .select('obra_id').eq('usuario_id',Number(usuario?.id)||0);
-    if(error){
-      console.error('Relatórios: não foi possível validar vínculos por obra',error);
-      alert('Não foi possível validar as obras autorizadas. A consulta foi bloqueada.');
-      return;
-    }
-    idsPermitidos=new Set((vinculos||[]).map(v=>String(v.obra_id)).filter(v=>/^\d+$/.test(v)));
-  }
-
-  async function carregarTodosPatrimoniosRelatorio(){
-    const todos = [];
-    const tamanhoPagina = 1000;
-    let inicio = 0;
-    if(!eOwnerRelatorio && idsPermitidos.size===0)return {data:[],error:null};
-
-    while(true){
-      let consulta=db().from("patrimonio").select("*");
-      if(!eOwnerRelatorio)consulta=consulta.in('obra_id',[...idsPermitidos]);
-      const resposta=await consulta.order("id", {ascending:false})
-        .range(inicio, inicio + tamanhoPagina - 1);
-
-      if(resposta.error) return { data:todos, error:resposta.error };
-
-      const lote = Array.isArray(resposta.data) ? resposta.data : [];
-      todos.push(...lote);
-
-      if(lote.length < tamanhoPagina) break;
-      inicio += tamanhoPagina;
-    }
-
-    return { data:todos, error:null };
-  }
-
-  const patResp = await carregarTodosPatrimoniosRelatorio();
-
-  const obrasResp = !eOwnerRelatorio && !idsPermitidos.size
-    ? {data:[],error:null}
-    : await (eOwnerRelatorio ? db().from("obras").select("*")
-      : db().from("obras").select("*").in('id',[...idsPermitidos]))
-      .order("nome");
-
-  const empresasResp = await db()
-    .from("empresas")
-    .select("*")
-    .order("nome");
-
-  const siengeResp = await db()
-    .from("sienge_codigos")
-    .select("*")
-    .eq("ativo", true);
-
-  const movResp = !eOwnerRelatorio && !idsPermitidos.size
-    ? {data:[],error:null}
-    : await (eOwnerRelatorio ? db().from("movimentacoes").select("*")
-      : db().from("movimentacoes").select("*").or(
-        `obra_origem_id.in.(${[...idsPermitidos].join(',')}),obra_destino_id.in.(${[...idsPermitidos].join(',')})`
-      )).order("id",{ascending:false}).limit(50);
-
-  if(patResp.error){
-    console.error(patResp.error);
-    alert(patResp.error.message);
-    return;
-  }
-
-  if(obrasResp.error){
-    console.error(obrasResp.error);
-  }
-
-  if(empresasResp.error){
-    console.warn("Não foi possível carregar empresas:", empresasResp.error.message);
-  }
-
-  if(siengeResp.error){
-    console.warn("Não foi possível carregar códigos Sienge:", siengeResp.error.message);
-  }
-
-  if(movResp.error){
-    console.error(movResp.error);
-  }
-
-let dadosPatrimonios = patResp.data || [];
-let dadosMovimentacoes = movResp.data || [];
-
-/* Acesso de leitura por obra: usuario_obras é a fonte canônica dos vínculos.
- * atlas_usuario_obras determina a obra OPERACIONAL (lado da transferência),
- * não restringe a consulta a essa única obra. Perfil não concede visão global.
- * Segurança real requer políticas RLS no servidor: este filtro é apenas UI. */
-let obrasVisiveis = obrasResp.data || [];
-if(!eOwnerRelatorio){
-  dadosPatrimonios = dadosPatrimonios.filter(p=>idsPermitidos.has(String(p.obra_id)));
-  dadosMovimentacoes = dadosMovimentacoes.filter(m=>
-    idsPermitidos.has(String(m.obra_origem_id)) || idsPermitidos.has(String(m.obra_destino_id)));
-  obrasVisiveis = obrasVisiveis.filter(o=>idsPermitidos.has(String(o.id)));
+// A consulta principal começa pelo cadastro. As bases auxiliares nunca bloqueiam
+// a primeira renderização; resultados parciais não podem ser exportados.
+let atlasRelEstadoPat='carregando', atlasRelEstadoHist='aguardando';
+let atlasRelAuxPromise=null;
+function atlasRelAviso(texto){const el=document.getElementById('atlasMovAviso');if(el)el.textContent=texto;}
+function atlasRelBloquearFiltros(bloquear){
+  const el=document.querySelector('#atlasMovimentacoesCard .atlas-mov-filters');
+  if(el){el.inert=bloquear;el.setAttribute('aria-busy',String(bloquear));}
+  const ordenacao=document.getElementById('atlasMovOrdenacao');if(ordenacao)ordenacao.disabled=bloquear;
+  document.querySelectorAll('#atlasMovimentacoesCard .atlas-mov-sort-col').forEach(b=>b.disabled=bloquear);
 }
-patrimonios = dadosPatrimonios;
-  atlasMovPatrimoniosPorId = new Map(patrimonios.map(p => [String(p.id), p]));
-obras = obrasVisiveis;
-  atlasConfigurarObraUnicaRelatorio();
-empresas = empresasResp.data || [];
-siengeCodigos = siengeResp.data || [];
-movimentacoes = dadosMovimentacoes;
-  carregarSiengeInsumosPremium(false);
-  carregarFiltroObras();
-  carregarChecksObrasSienge();
-  renderizarRelatorio();
-  await atlasCarregarMovimentacoes();
-  // BDR V11.1: sininho agora é global em JS/bdrNotificacoes.js; não gerar alertas locais aqui.
+function atlasRelConsultaPronta(historico=false){
+  if(atlasRelEstadoPat!=='pronto'){
+    atlasRelAviso(atlasRelEstadoPat==='erro'?'Não foi possível concluir a consulta patrimonial. Reabra Relatórios para tentar novamente.':'Carregando a base patrimonial completa. A consulta e as ações serão liberadas em seguida.');return false;
+  }
+  if(historico&&(atlasRelEstadoHist!=='pronto'||atlasMovErroAuditoriaBaixas)){
+    atlasRelAviso(atlasRelEstadoHist==='erro'||atlasMovErroAuditoriaBaixas?'Histórico/auditoria incompleto. Reabra Relatórios antes de imprimir, exportar ou consultar detalhes.':'Carregando histórico e auditoria. A ação ficará disponível quando a conferência terminar.');return false;
+  }
+  return true;
+}
+function atlasRelCompararDatas(av,bv,aid,bid,crescente){
+  const tempo=v=>v?new Date(String(v).replace(' ','T')).getTime():NaN;
+  const a=tempo(av),b=tempo(bv), va=Number.isFinite(a),vb=Number.isFinite(b);
+  if(va!==vb)return va?-1:1;
+  return (va?(crescente?a-b:b-a):0)||(Number(bid)-Number(aid));
+}
+function atlasRelAplicarPatrimonios(dados){
+  atlasMovPatrimoniosPorId=new Map(dados.map(p=>[String(p.id),p]));
+  patrimonios=dados.filter(window.AtlasPatrimonial.cadastrado);
+  atlasMovMontarCadastros();
+}
+async function atlasRelCarregarAuxiliares(eOwnerRelatorio,idsPermitidos){
+  const vazio={data:[],error:null};
+  const [emp,sie,mov]=await Promise.all([
+    db().from('empresas').select('*').order('nome'),
+    db().from('sienge_codigos').select('*').eq('ativo',true),
+    !eOwnerRelatorio&&!idsPermitidos.size?Promise.resolve(vazio):(eOwnerRelatorio?db().from('movimentacoes').select('*'):db().from('movimentacoes').select('*').or(`obra_origem_id.in.(${[...idsPermitidos].join(',')}),obra_destino_id.in.(${[...idsPermitidos].join(',')})`)).order('id',{ascending:false}).limit(50)
+  ]);
+  empresas=emp.data||[];siengeCodigos=sie.data||[];
+  movimentacoes=(mov.data||[]).filter(m=>(eOwnerRelatorio||idsPermitidos.has(String(m.obra_origem_id))||idsPermitidos.has(String(m.obra_destino_id)))&&atlasMovEventoOperacional(m));
+  if(mov.error)console.error('Relatórios: falha na consulta auxiliar de movimentações',mov.error);
+  if(emp.error||sie.error)throw emp.error||sie.error;
+  if(temPermissaoRelatoriosBDR('SIENGE_EXPORTAR'))await carregarSiengeInsumosPremium(false);
+}
+async function carregarDados(){
+  if(!aplicarPermissoesRelatoriosBDR())return;
+  if(!db()){atlasRelEstadoPat='erro';atlasRelAviso('Supabase não carregado.');return;}
+  atlasRelBloquearFiltros(true);
+  try{
+    const usuario=usuarioAtualRelatoriosBDR();
+    const eOwnerRelatorio=Number(usuario?.id)===1&&usuario?.owner_sistema===true;
+    let idsPermitidos=new Set();
+    if(!eOwnerRelatorio){
+      const {data:vinculos,error}=await db().from('usuario_obras').select('obra_id').eq('usuario_id',Number(usuario?.id)||0);
+      if(error)throw error;
+      idsPermitidos=new Set((vinculos||[]).map(v=>String(v.obra_id)).filter(v=>/^\d+$/.test(v)));
+    }
+    const semEscopo=!eOwnerRelatorio&&!idsPermitidos.size;
+    const vazio={data:[],error:null};
+    const consultaPat=()=>{let q=db().from('patrimonio').select('*');if(!eOwnerRelatorio)q=q.in('obra_id',[...idsPermitidos]);return q;};
+    const autorizado=p=>eOwnerRelatorio||idsPermitidos.has(String(p.obra_id));
+    // Duas fontes ordenadas pelo campo de data efetivamente usado na lista.
+    // A fusão das 30 primeiras de cada fonte já contém a primeira página real.
+    async function primeiraFonte(semDataCadastro){
+      if(semEscopo)return [];
+      const campo=semDataCadastro?'created_at':'data_cadastro', dados=[];
+      for(let offset=0;dados.length<30;offset+=30){
+        let q=consultaPat().eq('ativo',true);
+        q=semDataCadastro?q.is('data_cadastro',null):q.not('data_cadastro','is',null);
+        const r=await q.order(campo,{ascending:false,nullsFirst:false}).order('id',{ascending:false}).range(offset,offset+29);
+        if(r.error)throw r.error;
+        const lote=r.data||[];dados.push(...lote.filter(p=>autorizado(p)&&window.AtlasPatrimonial.cadastrado(p)));
+        if(lote.length<30)break;
+      }
+      return dados.slice(0,30);
+    }
+    const [obrasResp,comData,semData]=await Promise.all([
+      semEscopo?Promise.resolve(vazio):(eOwnerRelatorio?db().from('obras').select('*'):db().from('obras').select('*').in('id',[...idsPermitidos])).order('nome'),
+      primeiraFonte(false),primeiraFonte(true)
+    ]);
+    if(obrasResp.error)throw obrasResp.error;
+    obras=(obrasResp.data||[]).filter(o=>eOwnerRelatorio||idsPermitidos.has(String(o.id)));
+    const primeira=[...comData,...semData].sort((a,b)=>atlasRelCompararDatas(a.data_cadastro||a.created_at,b.data_cadastro||b.created_at,a.id,b.id,false)).slice(0,30);
+    atlasRelAplicarPatrimonios(primeira);
+    atlasMovPovoarFiltros();atlasRenderMov();
+    // Mantém a página visível enquanto carrega a base completa por chave.
+    await new Promise(resolve=>setTimeout(resolve,0));
+    const todos=[];let anterior=null;
+    if(!semEscopo){
+      while(true){
+        let q=consultaPat();if(anterior!==null)q=q.lt('id',anterior);
+        const r=await q.order('id',{ascending:false}).range(0,999);
+        if(r.error)throw r.error;
+        const pagina=r.data||[];todos.push(...pagina);
+        if(pagina.length<1000)break;
+        const ultimo=pagina[pagina.length-1].id;if(String(ultimo)===String(anterior))throw new Error('Paginação patrimonial sem avanço.');anterior=ultimo;
+      }
+    }
+    atlasRelAplicarPatrimonios(todos.filter(autorizado));
+    atlasRelEstadoPat='pronto';atlasRelEstadoHist='carregando';
+    atlasMovPovoarFiltros();atlasMovPagina=1;atlasRenderMov(true);atlasRelBloquearFiltros(false);
+    // As rotinas antigas continuam disponíveis apenas com a base completa.
+    atlasConfigurarObraUnicaRelatorio();carregarFiltroObras();carregarChecksObrasSienge();renderizarRelatorio();
+    // Histórico e fotos enriquecem a consulta, mas não adicionam eventos ao
+    // filtro inicial CADASTRO nem alteram a página escolhida pelo usuário.
+    void atlasCarregarMovimentacoes();
+    void atlasMovCarregarFotos().then(()=>{if(atlasRelEstadoPat==='pronto')atlasRenderMov(true);});
+    // Sienge e dados legados carregam depois de a consulta patrimonial estar disponível.
+    atlasRelAuxPromise=atlasRelCarregarAuxiliares(eOwnerRelatorio,idsPermitidos).catch(e=>{console.error('Relatórios: falha na carga auxiliar',e);throw e;});
+    atlasRelAuxPromise.catch(()=>{});
+  }catch(e){
+    atlasRelEstadoPat='erro';atlasRelEstadoHist='erro';
+    console.error('Relatórios: falha no carregamento patrimonial',e);atlasRenderMov();
+  }
 }
 
 function carregarFiltroObras(){
@@ -296,7 +287,7 @@ function carregarChecksObrasSienge(){
     box.innerHTML += `
       <label class="obra-check">
         <input type="checkbox" class="obra-sienge-check" value="${o.id}" onchange="alternarObraRelatorio(this)">
-        <span>${o.codigo_sienge || o.codigo_obra || "-"} - ${o.nome || "-"} (${qtd})</span>
+        <span>${o.codigo_obra || o.codigo_sienge || "-"} - ${o.nome || "-"} (${qtd})</span>
       </label>
     `;
   });
@@ -429,13 +420,15 @@ function identificacaoInteligenteRelatorio(p){
   return p.codigo_qr || p.codigo_bem || p.etiqueta || p.codigo_antigo || `ID-${p.id || "-"}`;
 }
 
+function valorNumericoRelatorio(p){
+  return modoRelatorioHistorico ? window.AtlasPatrimonial.numero(p?.valor ?? p?.valor_aquisicao) : window.AtlasPatrimonial.valor(p);
+}
+function statusPatrimonioRelatorio(p){
+  return modoRelatorioHistorico ? String(p.status || "-") : window.AtlasPatrimonial.status(p);
+}
 function valorPatrimonioRelatorio(p){
-  const bruto = p?.valor_bem ?? p?.valor_aquisicao ?? p?.valor;
-  const numero = typeof bruto === "string"
-    ? Number(bruto.replace(/\./g, "").replace(",", "."))
-    : Number(bruto);
-  if(!Number.isFinite(numero)) return "-";
-  return numero.toLocaleString("pt-BR", {style:"currency", currency:"BRL"});
+  const numero = valorNumericoRelatorio(p);
+  return numero === null ? "-" : numero.toLocaleString("pt-BR", {style:"currency", currency:"BRL"});
 }
 
 function compararIdentificacaoRelatorio(a,b){
@@ -456,29 +449,17 @@ function atualizarVisibilidadeObraRelatorio(){
 }
 
 function nomesObrasRelatorioAtual(){
-  const marcadas = obrasSelecionadasSienge();
-
-  if(marcadas.length){
-    return obras
-      .filter(o => marcadas.includes(String(o.id)))
-      .map(o => `${o.codigo_obra || o.codigo_sienge || "-"} - ${o.nome || "-"}`)
-      .join("; ");
+  if(modoRelatorioHistorico){
+    const itens=conferenciaAtualRelatorio?.patrimonios_json || [];
+    return [...new Set(itens.map(i=>i.obra).filter(Boolean))].join('; ') || `Obra/setor ID ${conferenciaAtualRelatorio?.obra_id || '-'}`;
   }
-
-  const obraId = valor("filtroObra");
-  if(obraId){
-    const obra = obras.find(o => String(o.id) === String(obraId));
-    return obra ? `${obra.codigo_obra || obra.codigo_sienge || "-"} - ${obra.nome || "-"}` : "-";
-  }
-
-  const nomesFiltrados = [...new Set(
-    filtradosAtuais.map(p => {
-      const obra = obras.find(o => String(o.id) === String(p.obra_id));
-      return obra ? `${obra.codigo_obra || obra.codigo_sienge || "-"} - ${obra.nome || "-"}` : (p.localizacao || "-");
-    })
-  )].filter(Boolean);
-
-  return nomesFiltrados.length ? nomesFiltrados.join("; ") : "Todas";
+  const selecionadas=idsObrasRelatorioPatrimonial();
+  if(selecionadas.length) return obras.filter(o=>selecionadas.includes(String(o.id))).map(atlasNomeObra).join('; ') || '-';
+  const nomes=[...new Set(filtradosAtuais.map(p=>{
+    const obra=obras.find(o=>String(o.id)===String(p.obra_id));
+    return obra?atlasNomeObra(obra):(p.localizacao||'-');
+  }))];
+  return nomes.join('; ') || 'Todas';
 }
 
 function periodoFiltroRelatorioTexto(){
@@ -547,6 +528,16 @@ function atualizarCabecalhoDocumentoRelatorio(){
   setTexto("relatorioDocPeriodoEfetivo", periodoEfetivoLancamentos());
   setTexto("relatorioDocUsuario", usuario?.nome || usuario?.usuario || "Usuário não identificado");
   setTexto("relatorioDocTotal", String(filtradosAtuais.length));
+  if(modoRelatorioHistorico && conferenciaAtualRelatorio){
+    const c=conferenciaAtualRelatorio;
+    const br=v=>v?String(v).slice(0,10).split('-').reverse().join('/'):'';
+    setTexto("relatorioDocEmissao",`Conferido em ${formatarDataConferencia(c.conferido_em||c.created_at)}`);
+    setTexto("relatorioDocUsuario",c.criado_por_nome||'-');
+    setTexto("relatorioDocPeriodo",c.periodo_inicio||c.periodo_fim?`${br(c.periodo_inicio)||'Início'} até ${br(c.periodo_fim)||'Data da conferência'}`:'Sem filtro de período na conferência');
+  }
+  const campoValor=document.getElementById("relatorioDocValorAtivoCampo");
+  if(campoValor) campoValor.hidden=modoRelatorioHistorico || !temPermissaoRelatoriosBDR("VALORES_VER");
+  if(!modoRelatorioHistorico && temPermissaoRelatoriosBDR("VALORES_VER")) setTexto("relatorioDocValorAtivo", atlasMovMoeda(window.AtlasPatrimonial.total(filtradosAtuais)));
 }
 
 
@@ -650,19 +641,26 @@ function renderizarTabelaPaginaRelatorio(){
     corpo.innerHTML += `
       <tr>
         <td class="relatorio-numero-linha">${indiceInicial + indicePagina + 1}</td>
-        <td>${identificacaoInteligenteRelatorio(p)}</td>
-        <td>${p.nome_bem || "-"}</td>
+        <td>${escaparHtmlRelatorio(identificacaoInteligenteRelatorio(p))}</td>
+        <td>${escaparHtmlRelatorio(p.nome_bem || "-")} <span data-atlas-galeria-id="${Number(p.id)}"></span></td>
         <td>${tipoExibicao}</td>
-        <td><span class="status ${p.status || ""}">${String(p.status || "-").replaceAll("_", " ")}</span></td>
-        <td class="coluna-obra-relatorio">${obraObj ? `${obraObj.codigo_obra || obraObj.codigo_sienge || "-"} - ${obraObj.nome || "-"}` : (p.localizacao || "-")}</td>
-        <td>${p.marca || "-"}</td>
-        <td>${p.modelo || "-"}</td>
-        <td>${p.numero_serie || p.placa || "-"}</td>
+        <td><span class="status ${statusPatrimonioRelatorio(p)}">${statusPatrimonioRelatorio(p).replaceAll("_", " ")}</span></td>
+        <td class="coluna-obra-relatorio">${modoRelatorioHistorico ? escaparHtmlRelatorio(p.localizacao||"-") : (obraObj ? `${obraObj.codigo_obra || obraObj.codigo_sienge || "-"} - ${obraObj.nome || "-"}` : (p.localizacao || "-"))}</td>
+        <td>${escaparHtmlRelatorio(p.marca || "-")}</td>
+        <td>${escaparHtmlRelatorio(p.modelo || "-")}</td>
+        <td>${escaparHtmlRelatorio(p.numero_serie || p.placa || "-")}</td>
         <td>${valorPatrimonioRelatorio(p)}</td>
         <td>${formatarDataHoraCadastroPatrimonio(p)}</td>
-        <td>${p.usuario_cadastro || p.cadastrado_por || "-"}</td>
+        <td>${escaparHtmlRelatorio(p.usuario_cadastro || p.cadastrado_por || "-")}</td>
       </tr>`;
   });
+  if(window.AtlasGaleria){
+    const itensPorId=new Map(itensPagina.map(p=>[String(p.id),p]));
+    corpo.querySelectorAll("[data-atlas-galeria-id]").forEach(el=>{
+      const p=itensPorId.get(el.dataset.atlasGaleriaId);
+      if(p)el.append(window.AtlasGaleria.botao(p,{compacto:true}));
+    });
+  }
   atualizarPaginacaoRelatorio();
 }
 // Busca original e seleção avançada usam a mesma normalização.
@@ -768,6 +766,7 @@ function atlasAbrirModalObras(){
   document.getElementById("atlasPesquisarObras").focus();
 }
 function atlasFecharModalObras(){
+  conferenciaAposSelecionarObra=false;
   document.getElementById("atlasModalObrasRelatorio").classList.remove("ativo");
   document.getElementById("atlasModalObrasRelatorio").setAttribute("aria-hidden","true");
 }
@@ -809,11 +808,16 @@ function atlasSelecionarObrasVisiveis(marcar){
 }
 function atlasLimparObrasModal(){atlasObrasRascunho.clear();atlasRenderizarObras()}
 function atlasAplicarObras(){
+  if(conferenciaAposSelecionarObra && atlasObrasRascunho.size!==1 && !(obras.length===1 && atlasObrasRascunho.size===0)){
+    alert("Selecione somente uma obra/setor para a assinatura.");return;
+  }
   atlasObrasFiltradas.clear();atlasObrasRascunho.forEach(id=>atlasObrasFiltradas.add(id));
   atlasObrasSelecaoAplicada = true;
   document.getElementById("filtroObra").value="";
   atlasAtualizarResumoObras();
+  const assinar=conferenciaAposSelecionarObra;
   atlasFecharModalObras();resetarPaginaRelatorio();renderizarRelatorio();atlasMovPagina=1;atlasRenderMov();
+  if(assinar){atlasRelTab('patrimonios');abrirConferenciaPatrimonial();}
 }
 // Ajuste somente de interface: a autorização e os filtros originais continuam intactos.
 function atlasConfigurarObraUnicaRelatorio(){
@@ -847,15 +851,14 @@ document.addEventListener("click",e=>{
 });
 
 function atlasStatusSelecionados(){return [...document.querySelectorAll('#atlasStatusOpcoes input:checked')].map(x=>x.value);}
-function atlasStatusAtualizarRotulo(){const sel=atlasStatusSelecionados(),nomes={ESTOQUE:'Estoque',EM_USO:'Em uso',MANUTENCAO:'Manutenção',BAIXADO:'Baixado'};const b=document.getElementById('atlasStatusBotao');if(b)b.textContent=sel.length?sel.map(x=>nomes[x]||x).join(', ')+' ▾':'Todos os status ▾';}
+function atlasStatusAtualizarRotulo(){const sel=atlasStatusSelecionados(),nomes={ESTOQUE:'Estoque',EM_USO:'Em uso',MANUTENCAO:'Manutenção',EM_TRANSITO:'Em trânsito',BAIXADO:'Baixado'};const b=document.getElementById('atlasStatusBotao');if(b)b.textContent=sel.length?sel.map(x=>nomes[x]||x).join(', ')+' ▾':'Ativos não baixados ▾';}
 function atlasStatusAlterado(){document.getElementById('filtroStatus').value='';atlasStatusAtualizarRotulo();resetarPaginaRelatorio();renderizarRelatorio();}
 function atlasLimparStatus(atualizar=true){document.querySelectorAll('#atlasStatusOpcoes input').forEach(x=>x.checked=false);document.getElementById('filtroStatus').value='';atlasStatusAtualizarRotulo();if(atualizar){resetarPaginaRelatorio();renderizarRelatorio();}}
 function atlasDefinirStatus(valor){document.querySelectorAll('#atlasStatusOpcoes input').forEach(x=>x.checked=x.value===valor);atlasStatusAlterado();}
 function atlasAlternarStatusFiltro(){const el=document.getElementById('atlasStatusOpcoes');el.hidden=!el.hidden;document.getElementById('atlasStatusBotao').setAttribute('aria-expanded',String(!el.hidden));}
 document.addEventListener('click',e=>{const el=document.querySelector('.atlas-status-filtro');if(el&&!el.contains(e.target)){document.getElementById('atlasStatusOpcoes').hidden=true;document.getElementById('atlasStatusBotao').setAttribute('aria-expanded','false');}});
 
-function renderizarRelatorio(){
-  if(modoRelatorioHistorico){ modoRelatorioHistorico=false; }
+function filtrarPatrimoniosRelatorio(usarSelecaoSienge=false){
 
   const busca = atlasNormalizarBuscaProduto(valor("busca"));
   const status = valor("filtroStatus");
@@ -864,9 +867,9 @@ function renderizarRelatorio(){
   const origem = valor("filtroOrigem");
   const dataInicio = valor("dataInicio");
   const dataFim = valor("dataFim");
-  const obrasMarcadas = obrasSelecionadasSienge();
+  const obrasMarcadas = usarSelecaoSienge ? obrasSelecionadasSienge() : [];
 
-  filtradosAtuais = patrimonios.filter(p => {
+  return patrimonios.filter(p => {
 
     const obraObj = obras.find(o => String(o.id) === String(p.obra_id));
 
@@ -889,7 +892,11 @@ function renderizarRelatorio(){
     const passaBusca = atlasNormalizarBuscaProduto(texto).includes(busca);
     const passaProdutos = atlasProdutosSelecionadosRelatorio.size===0 || atlasProdutosSelecionadosRelatorio.has(atlasNormalizarBuscaProduto(p.nome_bem));
     const estados=atlasStatusSelecionados();
-    const passaStatus = estados.length ? estados.includes(String(p.status||"").toUpperCase()) : (!status || p.status === status);
+    const statusEfetivo = window.AtlasPatrimonial.status(p);
+    const selecionados = estados.length ? estados : (status ? [status] : []);
+    const passaStatus = window.AtlasPatrimonial.cadastrado(p) && (selecionados.length
+      ? selecionados.includes(statusEfetivo)
+      : window.AtlasPatrimonial.ativo(p));
     const passaTipo = !tipo || p.tipo_item === tipo;
 
     /*
@@ -916,12 +923,17 @@ function renderizarRelatorio(){
     const passaPeriodo = dentroPeriodoRelatorio(p);
 
     return passaBusca && passaProdutos && passaStatus && passaTipo && passaObraMarcada && passaObraFiltro && passaOrigem && passaPeriodo;
-  });
+  }).sort(compararIdentificacaoRelatorio);
+}
 
-  filtradosAtuais.sort(compararIdentificacaoRelatorio);
+function renderizarRelatorio(){
+  modoRelatorioHistorico=false;
+  filtradosAtuais=filtrarPatrimoniosRelatorio();
+  const aviso=document.getElementById("avisoHistoricoConferencia");
+  if(aviso){aviso.className="atlas-conferencia-status";aviso.innerHTML="";}
 
   document.getElementById("resumo").innerText =
-    `Total encontrado: ${filtradosAtuais.length} patrimônio(s)`;
+    `Total encontrado: ${filtradosAtuais.length} patrimônio(s)` + (temPermissaoRelatoriosBDR("VALORES_VER") ? ` · Valor patrimonial ativo: ${atlasMovMoeda(window.AtlasPatrimonial.total(filtradosAtuais))}` : "");
 
   atualizarCabecalhoDocumentoRelatorio();
   atualizarKPIsRelatorio();
@@ -1073,13 +1085,15 @@ function atlasMovBaixaIdentificacao(m){
   const auditoria=atlasMovAuditoriaBaixa(m);
   if(auditoria)return {origem:'MOVIMENTACAO',nome:atlasMovBaixaUsuario(m),data:auditoria.data_movimentacao||null,observacao:auditoria.observacao||null};
   // Em caso de erro de leitura, não presumir que a baixa ocorreu no cadastro.
-  if(atlasMovErroAuditoriaBaixas)return {origem:'ERRO',nome:atlasMovCadastroUsuario(m),data:null,observacao:null};
+  if(atlasRelEstadoHist==='carregando'||atlasRelEstadoHist==='aguardando')return {origem:'PENDENTE',nome:null,data:null,observacao:null};
+  if(atlasRelEstadoHist==='erro'||atlasMovErroAuditoriaBaixas)return {origem:'ERRO',nome:atlasMovCadastroUsuario(m),data:null,observacao:null};
   // Patrimônio atualmente BAIXADO sem evento separado: mostrar o cadastrador e a
   // data do cadastro, deixando explícita a fonte da identificação.
   return {origem:'CADASTRO_INICIAL',nome:atlasMovCadastroUsuario(m),data:atlasMovCadastroData(m),observacao:null};
 }
 function atlasMovBaixaPessoaRelatorio(m){
   const info=atlasMovBaixaIdentificacao(m);
+  if(info.origem==='PENDENTE')return 'Consultando auditoria…';
   if(info.origem==='MOVIMENTACAO')return info.nome||'Baixa sem autor registrado';
   if(info.origem==='CADASTRO_INICIAL')return info.nome?`Cadastrado já BAIXADO por: ${info.nome}`:'Cadastro BAIXADO sem cadastrador identificado';
   return info.nome?`Cadastrado por: ${info.nome} (auditoria indisponível)`:'Autor da baixa não confirmado (auditoria indisponível)';
@@ -1257,7 +1271,7 @@ function atlasMovDataExibicao(m){
 }
 /* Seletores múltiplos do novo painel. Nenhuma seleção altera dados no banco. */
 const atlasMovSelecoes = {
-  obras: new Set(), funcionarios: new Set(), tipos: new Set(), status: new Set(), categorias: new Set()
+  obras: new Set(), funcionarios: new Set(), tipos: new Set(['CADASTRO']), status: new Set(), categorias: new Set()
 };
 const atlasMovOpcoes = {obras:[],funcionarios:[],tipos:[],status:[],categorias:[]};
 const atlasMovRotulos = {
@@ -1391,12 +1405,12 @@ function atlasMovExecutarAcao(acao){
   if(acao==='assinados')return abrirRelatoriosAssinados();
   if(acao==='assinar'){
     if(!exigirPermissaoRelatoriosBDR('PATRIMONIO_CONFERIR_RELATORIO'))return;
-    alert('A assinatura virtual existente é vinculada à conferência de uma única obra. Vamos abrir a tela de conferência antiga: selecione nela a obra e confirme o inventário antes de assinar. Os filtros deste novo relatório não são transferidos automaticamente.');
-    atlasRelTab('patrimonios');
-    return;
+    return abrirConferenciaPatrimonial(true);
   }
 }
-function atlasMovAbrirSienge(){
+async function atlasMovAbrirSienge(){
+  if(!atlasRelConsultaPronta())return;
+  try{await atlasRelAuxPromise;}catch(e){atlasRelAviso('Não foi possível carregar os dados do Sienge.');return;}
   if(!exigirPermissaoRelatoriosBDR('SIENGE_EXPORTAR','Você não tem permissão para exportar Sienge.'))return;
   const overlay=document.getElementById('atlasMovSiengeOverlay');
   if(!overlay)return;
@@ -1457,7 +1471,7 @@ function atlasMovAtualizarPeriodo(){
   atlasMovMudouFiltro();
 }
 function atlasMovLimparTodos(){
-  for(const nome of Object.keys(atlasMovSelecoes)){atlasMovSelecoes[nome].clear();atlasMovDesenharMulti(nome);}
+  for(const nome of Object.keys(atlasMovSelecoes)){atlasMovSelecoes[nome].clear();if(nome==='tipos')atlasMovSelecoes[nome].add('CADASTRO');atlasMovDesenharMulti(nome);}
   for(const id of ['atlasMovBusca']){const el=document.getElementById(id);if(el)el.value='';}
   const periodo=document.getElementById('atlasMovPeriodo');if(periodo)periodo.value='todos';
   const ordem=document.getElementById('atlasMovOrdenacao');if(ordem)ordem.value='data_desc';
@@ -1466,12 +1480,12 @@ function atlasMovLimparTodos(){
   document.querySelectorAll('#atlasMovimentacoesCard .atlas-mov-multi-popup').forEach(x=>x.hidden=true);
   atlasMovAtualizarPeriodo();
 }
-// A seleção vazia dos tipos é neutra, como nos demais filtros:
-// cadastro (cada bem uma vez) + histórico real de movimentações (cada evento).
+// A abertura e Limpar filtros selecionam CADASTRO explicitamente.
+// O usuário ainda pode consultar histórico ou todos os registros pelo seletor de tipos.
 function atlasMovBuscaPessoaDigitada(){
   const q=atlasMovNomeComparavel(document.getElementById('atlasMovBusca')?.value);
   if(q.length<3)return false;
-  return atlasMovDados.some(m=>m.origem_registro!=='PATRIMONIO_BAIXADO' &&
+  return (atlasMovIncluiHistorico()?atlasMovDados:atlasMovCadastroDados).some(m=>m.origem_registro!=='PATRIMONIO_BAIXADO' &&
     [...atlasMovParticipantes(m),atlasMovQuemEnviou(m)].some(v=>atlasMovNomeComparavel(v).includes(q)));
 }
 function atlasMovIncluiCadastro(){
@@ -1483,10 +1497,19 @@ function atlasMovIncluiHistorico(){
   return !t.size || t.has('HISTORICO') ||
     ['ENVIO','RECEBIMENTO','TRANSFERENCIA','BAIXA','OUTROS'].some(x=>t.has(x));
 }
+// Exclusões lógicas são assunto de auditoria administrativa, não do relatório patrimonial comum.
+function atlasMovEventoOperacional(m){
+  const p=atlasMovPatrimoniosPorId.get(String(m?.patrimonio_id??''));
+  if(p&&!window.AtlasPatrimonial.cadastrado(p))return false;
+  const tipo=String(m?.tipo_movimentacao||m?.tipo||'').trim().toUpperCase();
+  const estado=String(m?.status_novo||m?.status||'').trim().toUpperCase();
+  return estado!=='INATIVO'&&!['INATIVACAO','REATIVACAO'].includes(tipo)&&(tipo!=='EXCLUSAO_INATIVACAO'||estado==='BAIXADO');
+}
 function atlasMovFontesSelecionadas(){
   const t=atlasMovSelecoes.tipos;
   const cadastro=atlasMovIncluiCadastro()?atlasMovCadastroDados:[];
   const historico=atlasMovIncluiHistorico()?atlasMovDados.filter(m=>{
+    if(!atlasMovEventoOperacional(m))return false;
     // Baixa sintética é uma situação do cadastro, NÃO uma movimentação real.
     // Só integra o histórico quando se filtra explicitamente por BAIXA.
     if(m.origem_registro==='PATRIMONIO_BAIXADO')return t.has('BAIXA');
@@ -1503,7 +1526,7 @@ function atlasMovPovoarFiltros(){
       const n=String(nome||'').trim();if(n)pessoas.set(n.toLocaleLowerCase('pt-BR'),n);
     }
     const tipo=String(p.tipo_item||'').trim();if(tipo)categorias.set(tipo.toUpperCase(),tipo);
-    const stat=atlasMovStatusFiltro(p);estados.set(stat,atlasMovStatusLabel(stat));
+    const stat=window.AtlasPatrimonial.status(p)||'SEM_STATUS';estados.set(stat,atlasMovStatusLabel(stat));
   }
   for(const m of atlasMovDados){
     for(const nome of [...atlasMovParticipantes(m),atlasMovQuemEnviou(m)]){
@@ -1545,6 +1568,10 @@ function atlasMovVisiveis(){
     if(obrasSel.size&&!(sentido!=='destino'&&obrasSel.has(origem))&&!(sentido!=='origem'&&obrasSel.has(destino)))return false;
     if(funcSel.size&&![...atlasMovParticipantes(m),atlasMovQuemEnviou(m)].some(v=>[...funcSel].some(f=>atlasMovMesmoFuncionario(v,f))))return false;
     if(tipoSel.size&&!tipoSel.has(atlasMovTipoRegistro(m))&&!(tipoSel.has('HISTORICO')&&m.origem_registro!=='CADASTRO_PATRIMONIAL'&&m.origem_registro!=='PATRIMONIO_BAIXADO'))return false;
+    if(m.origem_registro==='CADASTRO_PATRIMONIAL'){
+      const p=atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m;
+      if(!window.AtlasPatrimonial.cadastrado(p))return false;
+    }
     if(statusSel.size&&!statusSel.has(atlasMovStatusFiltro(m)))return false;
     if(catSel.size){
       const p=atlasMovPatrimoniosPorId.get(String(m.patrimonio_id));
@@ -1564,11 +1591,7 @@ function atlasMovVisiveis(){
     if(ordem==='destino')return atlasMovObra(a.obra_destino_id).localeCompare(atlasMovObra(b.obra_destino_id),'pt-BR');
     if(ordem==='tipo')return atlasMovTipoLabel(a).localeCompare(atlasMovTipoLabel(b),'pt-BR');
     if(ordem==='status')return atlasMovStatusLabel(a.status).localeCompare(atlasMovStatusLabel(b.status),'pt-BR');
-    const av=atlasMovDataEvento(a),bv=atlasMovDataEvento(b);
-    const ta=av?new Date(String(av).replace(' ','T')).getTime():null,tb=bv?new Date(String(bv).replace(' ','T')).getTime():null;
-    if(ta==null||Number.isNaN(ta))return tb==null||Number.isNaN(tb)?0:1;
-    if(tb==null||Number.isNaN(tb))return -1;
-    return ordem==='data_asc'?ta-tb:tb-ta;
+    return atlasRelCompararDatas(atlasMovDataEvento(a),atlasMovDataEvento(b),a.patrimonio_id||a.id,b.patrimonio_id||b.id,ordem==='data_asc');
   });
   return lista;
 }
@@ -1634,7 +1657,7 @@ function atlasMovAtualizarPerfilFuncionario(lista){
 }
 
 function atlasAtualizarCabecalhoMov(lista){
-  const resumo=atlasMovResumo(lista),set=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t;};
+  const resumo=atlasRelEstadoPat==='pronto'&&(!atlasMovIncluiHistorico()||atlasRelEstadoHist==='pronto')?atlasMovResumo(lista):null,set=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t;};
   set('bdrMovEmitido','Emitido por: '+atlasMovEmitente());set('bdrMovEmissao','Emissão: '+new Date().toLocaleString('pt-BR'));set('bdrMovFiltros','Filtros: '+atlasMovFiltroDescricao());
   set('atlasMovContador',`${lista.length} registro${lista.length===1?'':'s'} encontrado${lista.length===1?'':'s'}`);
   const cadastro=atlasMovIncluiCadastro(),historico=atlasMovIncluiHistorico();
@@ -1647,7 +1670,7 @@ function atlasAtualizarCabecalhoMov(lista){
   const formatar=x=>x?x.split('-').reverse().join('/'):'';
   const di=document.getElementById('atlasMovDataInicio')?.value||'',df=document.getElementById('atlasMovDataFim')?.value||'';
   set('atlasMovResumoPeriodo',di||df?`Período: ${formatar(di)||'início'} a ${formatar(df)||'hoje'}`:'Período: todo o histórico');
-  const el=document.getElementById('bdrMovIndicadores');if(el)el.innerHTML=[
+  const el=document.getElementById('bdrMovIndicadores');if(el&&!resumo)el.replaceChildren();if(el&&resumo)el.innerHTML=[
     ['fa-arrow-right-arrow-left',historico&&!cadastro?'Movimentações':'Registros',resumo.total],
     ['fa-cube','Patrimônios',resumo.patrimonios],
     ['fa-users','Funcionários',resumo.participantes],
@@ -1661,6 +1684,7 @@ function atlasMovOrdenarColuna(valor){
 }
 // Salto direto para qualquer página sem percorrer páginas intermediárias.
 function atlasMovIrParaPagina(pagina){
+  if(!atlasRelConsultaPronta(atlasMovIncluiHistorico()))return;
   const nova=Number(pagina);
   if(!Number.isSafeInteger(nova)||nova<1||nova===atlasMovPagina)return;
   atlasMovPagina=nova;
@@ -1678,14 +1702,17 @@ function atlasMovIrParaPagina(pagina){
   posicionar();requestAnimationFrame(posicionar);
 }
 function atlasMovMudarPagina(direcao){if(Number.isFinite(direcao)&&direcao)atlasMovIrParaPagina(atlasMovPagina+(direcao>0?1:-1));}
-function atlasRenderMov(){
+function atlasRenderMov(emSegundoPlano=false){
   const painelResultados=document.querySelector('#atlasMovimentacoesCard .atlas-mov-results');
-  if(painelResultados) painelResultados.style.paddingBottom='';
+  if(painelResultados&&!emSegundoPlano) painelResultados.style.paddingBottom='';
   const corpo=document.getElementById('atlasMovCorpo');if(!corpo)return;
-  const lista=atlasMovVisiveis(),paginas=Math.max(1,Math.ceil(lista.length/ATLAS_MOV_POR_PAGINA));
+  const parcial=atlasRelEstadoPat!=='pronto';
+  const histPendente=atlasMovIncluiHistorico()&&atlasRelEstadoHist!=='pronto';
+  const bloqueado=atlasRelEstadoPat==='erro'||(!parcial&&histPendente);
+  const lista=bloqueado?[]:atlasMovVisiveis(),paginas=Math.max(1,Math.ceil(lista.length/ATLAS_MOV_POR_PAGINA));
   atlasMovPagina=Math.min(Math.max(1,atlasMovPagina),paginas);
   const ini=(atlasMovPagina-1)*ATLAS_MOV_POR_PAGINA;
-  corpo.innerHTML=lista.slice(ini,ini+ATLAS_MOV_POR_PAGINA).map(m=>{
+  const htmlLinhas=lista.slice(ini,ini+ATLAS_MOV_POR_PAGINA).map(m=>{
     const tipo=atlasMovTipoRegistro(m),status=atlasMovStatusFiltro(m);
     const eCadastro=m.origem_registro==='CADASTRO_PATRIMONIAL';
     const classe=({ENVIADO:'enviado',RECEBIDO:'recebido',TRANSFERIDO:'transferido',RECEBIDA_DIVERGENCIA:'divergencia',EM_TRANSITO:'transito',CANCELADO:'cancelado',BAIXADO:'baixado',AGUARDANDO_RECEBIMENTO:'transito',ESTOQUE:'recebido',DISPONIVEL:'recebido',EM_USO:'enviado',MANUTENCAO:'transito'})[status]||'outro';
@@ -1704,25 +1731,26 @@ function atlasRenderMov(){
     const baixaAuditada=identificacaoBaixa?.origem==='MOVIMENTACAO';
     const baixaNoCadastro=identificacaoBaixa?.origem==='CADASTRO_INICIAL';
     const erroBaixa=identificacaoBaixa?.origem==='ERRO';
+    const baixaPendente=identificacaoBaixa?.origem==='PENDENTE';
     const cadastrador=atlasMovCadastroUsuario(m);
-    const nomeExibido=baixaAtual?(identificacaoBaixa.nome||(baixaAuditada?'Baixa sem autor registrado':erroBaixa?'Auditoria indisponível':'Cadastrador não identificado')):responsavel;
+    const nomeExibido=baixaAtual?(identificacaoBaixa.nome||(baixaPendente?'Consultando auditoria…':baixaAuditada?'Baixa sem autor registrado':erroBaixa?'Auditoria indisponível':'Cadastrador não identificado')):responsavel;
     const infoBaixa=baixaAtual
       ?(baixaAuditada
         ?`<small class="atlas-mov-auditoria-baixa" title="Autor da alteração de status conforme a movimentação registrada">Baixa realizada · Cadastro: ${atlasMovEsc(cadastrador||'não informado')}</small>`
         :baixaNoCadastro
           ?`<small class="atlas-mov-auditoria-baixa" title="Identificação pelo cadastro; não existe movimentação separada de baixa">BAIXADO no cadastro · sem baixa separada</small>`
-          :`<small class="atlas-mov-auditoria-baixa" title="Não foi possível consultar o histórico da baixa">${cadastrador?'Nome do cadastrador · auditoria indisponível':'Consulta de baixas indisponível'}</small>`):'';
-    const dataBaixa=baixaAtual
+          :baixaPendente?'':`<small class="atlas-mov-auditoria-baixa" title="Não foi possível consultar o histórico da baixa">${cadastrador?'Nome do cadastrador · auditoria indisponível':'Consulta de baixas indisponível'}</small>`):'';
+    const dataBaixa=baixaAtual&&!baixaPendente
       ?`<small class="atlas-mov-auditoria-data" title="${baixaAuditada?'Data da movimentação de baixa':baixaNoCadastro?'Data do cadastro (sem evento separado)':'Não foi possível consultar a auditoria'}">${atlasMovEsc(baixaAuditada?'Baixa: '+atlasMovDataOperacao(identificacaoBaixa.data):baixaNoCadastro?'Cadastro: '+atlasMovDataOperacao(identificacaoBaixa.data):'Baixa: auditoria indisponível')}</small>`:'';
     const foto=atlasMovFoto(m);
     const mid=Number(m.id);
-    const origemTexto=eCadastro?(atlasMovOrigemRegistrada(m)||'Sem origem registrada'):atlasMovObra(m.obra_origem_id);
+    const origemTexto=eCadastro?(atlasMovOrigemRegistrada(m)||(atlasRelEstadoHist==='pronto'?'Sem origem registrada':atlasRelEstadoHist==='erro'?'Histórico indisponível':'Consultando origem…')):atlasMovObra(m.obra_origem_id);
     const destinoTexto=eCadastro?atlasMovObra(p.obra_id):atlasMovObra(m.obra_destino_id);
     const icone=(tipo==='CADASTRO'?'fa-box':tipo==='RECEBIMENTO'?'fa-arrow-down':tipo==='ENVIO'?'fa-arrow-up':tipo==='TRANSFERENCIA'?'fa-arrow-right-arrow-left':tipo==='BAIXA'?'fa-arrow-down-long':'fa-box');
     const celTipo=eCadastro && soCadastro
       ?`<span class="atlas-mov-identificacao" title="${atlasMovEsc(identificacao||'Marca/modelo não informados')}">${atlasMovEsc(identificacao||'Não informado')}</span><small class="atlas-mov-valor">${valor===null?'Valor não informado':atlasMovEsc(atlasMovMoeda(valor))}</small>`
       :`<span class="atlas-mov-tipo atlas-mov-tipo-${tipo.toLowerCase()}"><i class="fa-solid ${icone}" aria-hidden="true"></i>${atlasMovEsc(atlasMovTipoLabel(m))}</span>`;
-    return `<tr class="${eCadastro?'atlas-mov-linha-cadastro':''}">
+    return `<tr data-registro-id="${Number(m.id)}" class="${eCadastro?'atlas-mov-linha-cadastro':''}">
       <td class="atlas-mov-data">${partes.length>1?`<i class="fa-regular fa-calendar" aria-hidden="true"></i><span class="atlas-mov-data-inline" title="${atlasMovEsc(data)}">${atlasMovEsc(partes[0])} <small>· ${atlasMovEsc(partes.slice(1).join(' '))}</small></span>`:'<span title="Data de evento não registrada">—</span>'}</td>
       <td><span class="atlas-mov-codigo" title="${atlasMovEsc(referencia)}">${atlasMovEsc(atlasMovCodigo(m))}</span>${eCadastro&&patAntigo?`<small class="atlas-mov-pat-antigo" title="Patrimônio antigo">Ant.: ${atlasMovEsc(patAntigo)}</small>`:''}</td>
       <td><div class="atlas-mov-item"><span class="atlas-mov-foto"><i class="fa-solid fa-box" aria-hidden="true"></i>${foto?`<img src="${atlasMovEsc(foto)}" loading="lazy" alt="" onerror="this.remove()">`:""}</span><span title="${atlasMovEsc(atlasMovDescricao(m))}">${atlasMovEsc(atlasMovDescricao(m))}</span></div></td>
@@ -1735,11 +1763,41 @@ function atlasRenderMov(){
       <td class="atlas-mov-acoes"><button type="button" onclick="atlasMovAbrir(${Number.isFinite(mid)?mid:0})" title="${eCadastro?'Ver dados do patrimônio':'Ver detalhes da remessa '+atlasMovEsc(referencia)}" aria-label="Ver detalhes de ${atlasMovEsc(atlasMovCodigo(m))}"><i class="fa-regular fa-eye" aria-hidden="true"></i></button></td>
     </tr>`;
   }).join('')||'<tr><td class="atlas-mov-empty" colspan="10"><i class="fa-regular fa-folder-open" aria-hidden="true"></i> Nenhum registro encontrado para os filtros selecionados.</td></tr>';
+  if(emSegundoPlano&&lista.length){
+    const tmp=document.createElement('tbody');tmp.innerHTML=htmlLinhas;
+    const novas=[...tmp.rows],atuais=[...corpo.rows];
+    if(novas.length===atuais.length&&novas.every((r,i)=>r.dataset.registroId===atuais[i].dataset.registroId&&r.cells.length===atuais[i].cells.length)){
+      novas.forEach((r,i)=>[...r.cells].forEach((cel,k)=>{
+        const atual=atuais[i].cells[k];if(atual.outerHTML!==cel.outerHTML)atual.replaceWith(cel);
+      }));
+    }else corpo.innerHTML=htmlLinhas;
+  }else corpo.innerHTML=htmlLinhas;
   atlasAtualizarCabecalhoMov(lista);
-  atlasMovAtualizarPerfilFuncionario(lista);
+  if(!parcial&&!histPendente)atlasMovAtualizarPerfilFuncionario(lista);
+  else {const perfil=document.getElementById('atlasMovResumoFuncionario');if(perfil)perfil.hidden=true;}
+  const resumoPainel=document.querySelector('#atlasMovimentacoesCard .atlas-mov-summary');
+  if(resumoPainel)resumoPainel.hidden=parcial||histPendente;
+  for(const id of ['atlasMovPaginacaoTopo','atlasMovPaginacaoBaixo']){const el=document.getElementById(id);if(el){el.hidden=false;el.inert=parcial||histPendente;el.setAttribute('aria-busy',String(parcial||histPendente));}}
+  const contador=document.getElementById('atlasMovContador');
+  if(parcial||histPendente){
+    if(contador)contador.textContent=atlasRelEstadoPat==='erro'||atlasRelEstadoHist==='erro'?'Consulta incompleta':'Carregando…';
+    if(!lista.length)corpo.innerHTML='<tr><td colspan="10" class="atlas-mov-empty">'+(atlasRelEstadoPat==='erro'||atlasRelEstadoHist==='erro'?'Não foi possível concluir a consulta. Reabra Relatórios para tentar novamente.':'Carregando registros…')+'</td></tr>';
+  }
   const faixa=document.getElementById('atlasMovFaixa');if(faixa)faixa.textContent=`Exibindo ${lista.length?ini+1:0}–${Math.min(ini+ATLAS_MOV_POR_PAGINA,lista.length)} de ${lista.length} registros`;
   atlasMovSincronizarPaginadores(lista.length);
+  if(parcial||histPendente){
+    for(const id of ['atlasMovPaginacaoTopo','atlasMovPaginacaoBaixo']){
+      const el=document.getElementById(id);if(!el)continue;
+      const estado=el.querySelector('.atlas-paginacao__estado'),info=el.querySelector('.atlas-paginacao__faixa');
+      if(estado)estado.textContent='—';if(info)info.textContent='Conferindo total…';
+    }
+  }
   atlasMovSincronizarCabecalhoHorizontal();
+  if(atlasRelEstadoPat==='erro')atlasRelAviso('Não foi possível concluir o carregamento dos patrimônios. Reabra Relatórios para tentar novamente.');
+  else if(parcial)atlasRelAviso('Cadastros recentes disponíveis. Conferindo total e preparando os filtros.');
+  else if(atlasRelEstadoHist==='erro')atlasRelAviso('Cadastro completo. Histórico indisponível ou incompleto; impressão, exportação e detalhes com auditoria estão bloqueados.');
+  else if(atlasRelEstadoHist!=='pronto')atlasRelAviso('Cadastros disponíveis. Histórico e auditoria carregando em segundo plano.');
+  else atlasRelAviso(atlasMovIncluiHistorico()?'Histórico disponível. Cada evento selecionado é um registro.':'Consulta patrimonial · uma linha por bem. Para consultar movimentações, altere Tipo de registro.'+(atlasMovErroAuditoriaBaixas?' Auditoria de baixas indisponível.':''));
 }
 
 function atlasMovDetalheGrupo(titulo,itens,icone='fa-list',classe=''){
@@ -1748,6 +1806,7 @@ function atlasMovDetalheGrupo(titulo,itens,icone='fa-list',classe=''){
   return `<section class="atlas-mov-detail-group ${classe}"><h4><i class="fa-solid ${icone}" aria-hidden="true"></i>${atlasMovEsc(titulo)}</h4><div class="atlas-mov-detail-grid">${validos.map(([nome,v])=>`<div class="atlas-mov-detail"><small>${atlasMovEsc(nome)}</small><strong>${atlasMovEsc(v)}</strong></div>`).join('')}</div></section>`;
 }
 function atlasMovAbrir(id){
+  if(!atlasRelConsultaPronta(true))return;
   const m=[...atlasMovCadastroDados,...atlasMovDados].find(x=>Number(x.id)===Number(id));if(!m)return;
   const p=atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m;
   const cadastro=m.origem_registro==='CADASTRO_PATRIMONIAL';
@@ -1834,6 +1893,7 @@ function atlasMovAbrir(id){
 function atlasMovEmitente(){const u=usuarioAtualRelatoriosBDR();return u?.nome||u?.nome_completo||u?.usuario||'Usuário não identificado';}
 function atlasMovLinhas(lista){return lista.map(m=>[atlasMovDataExibicao(m),atlasMovCodigo(m),atlasMovDescricao(m),atlasMovTipoLabel(m),atlasMovObra(m.obra_origem_id),atlasMovObra(m.obra_destino_id),atlasMovResponsavel(m),atlasMovStatusLabel(m.status),m.codigo_remessa||m.pedido_id||'',m.solicitado_por||'',atlasMovQuemEnviou(m)==='—'?'':atlasMovQuemEnviou(m),atlasMovDespachanteIntermediario(m)||'',m.recebido_por||'',atlasMovData(m.data_envio),atlasMovData(m.data_recebimento),[m.observacao,m.observacao_recebimento].filter(Boolean).join(' | ')]);}
 async function atlasExportarMovExcel(){
+  if(!atlasRelConsultaPronta(true))return;
   if(!exigirPermissaoRelatoriosBDR('RELATORIOS_EXPORTAR'))return;
   const lista=atlasMovVisiveis();if(!lista.length){alert('Nenhuma movimentação para exportar.');return;}
   if(!window.ExcelJS){alert('A biblioteca ExcelJS não foi carregada. Verifique a conexão.');return;}
@@ -1886,10 +1946,11 @@ function atlasMovCadastroLinhas(lista){
       atlasMovTipoLabel(m),String(p.tipo_item||'—'),atlasMovObra(m.obra_origem_id),
       m.origem_registro==='CADASTRO_PATRIMONIAL'?atlasMovTexto(m.localizacao||m.departamento):atlasMovObra(m.obra_destino_id),
       atlasMovResponsavel(m),atlasMovStatusLabel(m.status),p.marca||'—',p.modelo||'—',p.numero_serie||p.placa||'—',
-      p.valor_bem??p.valor_aquisicao??'',m.codigo_remessa||m.pedido_id||''];
+      atlasMovValorPatrimonio(p)??'',m.codigo_remessa||m.pedido_id||''];
   });
 }
 async function atlasExportarCadastroExcel(){
+  if(!atlasRelConsultaPronta())return;
   if(!exigirPermissaoRelatoriosBDR('RELATORIOS_EXPORTAR'))return;
   const lista=atlasMovVisiveis();if(!lista.length){alert('Nenhum patrimônio encontrado para exportar.');return;}
   if(!window.ExcelJS){alert('A biblioteca ExcelJS não foi carregada.');return;}
@@ -1935,10 +1996,7 @@ function atlasImprimirCadastro(){
    assinada nem a exportação de importação para o Sienge.
    =============================================================== */
 function atlasMovValorPatrimonio(p){
-  const valor=p?.valor_bem??p?.valor_aquisicao;
-  if(valor===null||valor===undefined||String(valor).trim()==='')return null;
-  const n=Number(valor);
-  return Number.isFinite(n)?n:null;
+  return window.AtlasPatrimonial.valor(p);
 }
 function atlasMovMoeda(n){return n===null?'Não informado':new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(n);}
 function atlasMovModoRelatorio(){
@@ -1946,7 +2004,14 @@ function atlasMovModoRelatorio(){
 }
 function atlasMovDividirConsulta(){
   const lista=atlasMovVisiveis();
-  return {lista,cadastros:lista.filter(x=>x.origem_registro==='CADASTRO_PATRIMONIAL'),eventos:lista.filter(x=>x.origem_registro!=='CADASTRO_PATRIMONIAL')};
+  const cadastros=lista.filter(x=>x.origem_registro==='CADASTRO_PATRIMONIAL');
+  const obter=m=>atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m;
+  return {lista,cadastros,ativos:cadastros.filter(m=>window.AtlasPatrimonial.ativo(obter(m))),
+    baixados:cadastros.filter(m=>window.AtlasPatrimonial.cadastrado(obter(m))&&window.AtlasPatrimonial.status(obter(m))==='BAIXADO'),
+    eventos:lista.filter(x=>x.origem_registro!=='CADASTRO_PATRIMONIAL')};
+}
+function atlasMovValorRegistros(lista){
+  return lista.reduce((s,m)=>s+window.AtlasPatrimonial.centavos(atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m),0)/100;
 }
 function atlasMovIdentificacoesFiltro(){
   const selecionadas=atlasMovSelecoes.obras;
@@ -1966,10 +2031,10 @@ function atlasMovPeriodoEfetivo(lista){
   return datas.length?`${datas[0].split('-').reverse().join('/')} a ${datas[datas.length-1].split('-').reverse().join('/')}`:'Não disponível nos registros';
 }
 function atlasMovTotalValor(cadastros){
-  let total=0,qtd=0,sem=0;
-  for(const m of cadastros){const p=atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m;const valor=atlasMovValorPatrimonio(p);
-    if(valor===null)sem++;else{total+=valor;qtd++;}}
-  return {total,qtd,sem};
+  let cents=0,qtd=0,sem=0;
+  for(const m of cadastros){const p=atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m;if(!window.AtlasPatrimonial.ativo(p))continue;const valor=atlasMovValorPatrimonio(p);
+    if(valor===null)sem++;else{cents+=window.AtlasPatrimonial.centavos(p);qtd++;}}
+  return {total:cents/100,qtd,sem};
 }
 function atlasMovCabecalhoDocumento(lista,titulo){
   const obrasFiltro=atlasMovIdentificacoesFiltro(),periodo=atlasMovPeriodoFiltro(),efetivo=atlasMovPeriodoEfetivo(lista);
@@ -2036,18 +2101,103 @@ function atlasMovDetalhamentoEvento(m){
   }
   return `<article class="doc-event-card"><h3>${atlasMovEsc(atlasMovCodigo(m))} · ${atlasMovEsc(atlasMovDescricao(m))}</h3><div class="doc-event-grid">${celulas.map(([nome,v])=>`<div><b>${atlasMovEsc(nome)}:</b> ${atlasMovEsc(v)}</div>`).join('')}</div></article>`;
 }
+function atlasResumoGerencialDados(patrimonios,regra,nomeObra){
+  const estados=new Map(),porObra=new Map(),categorias=new Map(),vistos=new Set();
+  const previstos=['EM_USO','ESTOQUE','MANUTENCAO','EM_TRANSITO'];
+  const novo=()=>({qtd:0,centavos:0,semValor:0});
+  const total=novo(),baixas=novo();
+  const somar=(t,p)=>{t.qtd++;t.centavos+=regra.centavos(p);if(regra.valor(p)===null)t.semValor++;};
+  for(const e of previstos)estados.set(e,novo());
+  for(const p of patrimonios){
+    if(!regra.cadastrado(p))continue;
+    const id=String(p.id??p.codigo_qr??p.codigo_bem??'');
+    if(id&&vistos.has(id))continue;if(id)vistos.add(id);
+    const estado=regra.status(p),baixado=estado==='BAIXADO',obra=String(p.obra_id??''),cat=String(p.tipo_item||'SEM CATEGORIA');
+    if(!porObra.has(obra))porObra.set(obra,{nome:nomeObra(p),ativo:novo(),baixado:novo(),estados:new Map()});
+    if(!categorias.has(cat))categorias.set(cat,{nome:cat,ativo:novo(),baixado:novo()});
+    const o=porObra.get(obra),c=categorias.get(cat);
+    if(baixado){somar(baixas,p);somar(o.baixado,p);somar(c.baixado,p);continue;}
+    if(!regra.ativo(p))continue;
+    if(!estados.has(estado))estados.set(estado,novo());
+    if(!o.estados.has(estado))o.estados.set(estado,novo());
+    somar(estados.get(estado),p);somar(o.estados.get(estado),p);somar(total,p);somar(o.ativo,p);somar(c.ativo,p);
+  }
+  return {estados:[...estados],obras:[...porObra.values()].sort((a,b)=>b.ativo.centavos-a.ativo.centavos||a.nome.localeCompare(b.nome)),categorias:[...categorias.values()].sort((a,b)=>b.ativo.centavos-a.ativo.centavos||a.nome.localeCompare(b.nome)),total,baixas,previstos};
+}
+function atlasResumoNomeObra(p){
+  const o=obras.find(x=>String(x.id)===String(p.obra_id));
+  return o?[o.codigo_obra||o.codigo_sienge,o.nome].filter(Boolean).join(' - '):(p.localizacao||'Sem obra');
+}
+function atlasResumoDosCadastros(cadastros){
+  return atlasResumoGerencialDados(cadastros.map(m=>atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m),window.AtlasPatrimonial,atlasResumoNomeObra);
+}
+function atlasResumoRotulo(e){return ({EM_USO:'Em uso',ESTOQUE:'Em estoque',MANUTENCAO:'Em manutenção',EM_TRANSITO:'Em trânsito',BAIXADO:'Baixados (fora do ativo)'})[e]||e.replaceAll('_',' ')||'Sem situação';}
+function atlasResumoNomeArquivo(tipo,obraIds=[]){
+  const data=new Intl.DateTimeFormat('pt-BR',{timeZone:'America/Cuiaba',day:'2-digit',month:'2-digit',year:'numeric'}).format(new Date()).replaceAll('/','-');
+  const ids=[...new Set(obraIds.map(String).filter(Boolean))];
+  const obra=ids.length===1?obras.find(x=>String(x.id)===ids[0]):null;
+  const sufixo=obra?[obra.codigo_obra||obra.codigo_sienge,obra.nome].filter(Boolean).join('_').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,65):'';
+  return 'BDR_'+tipo+(sufixo?'_'+sufixo:'')+'_'+data;
+}
+function atlasResumoExcel(livro,dados,meta){
+  const aba=livro.addWorksheet('Resumo gerencial',{views:[{state:'frozen',ySplit:7}]});
+  const moeda='"R$" #,##0.00;[Red]("R$" #,##0.00)';
+  aba.columns=[{width:52},...Array.from({length:13},()=>({width:20}))];
+  const faixa=(texto,cor='FF263243')=>{const n=aba.rowCount+1;aba.mergeCells(n,1,n,14);const c=aba.getCell(n,1);c.value=texto;c.font={bold:true,color:{argb:'FFFFFFFF'},size:12};c.fill={type:'pattern',pattern:'solid',fgColor:{argb:cor}};aba.getRow(n).height=24;};
+  const nota=texto=>{const n=aba.rowCount+1;aba.mergeCells(n,1,n,14);aba.getCell(n,1).value=texto;aba.getCell(n,1).alignment={wrapText:true,vertical:'middle'};aba.getRow(n).height=30;};
+  const cab=valores=>{const row=aba.addRow(valores);row.height=34;row.eachCell(c=>{c.fill={type:'pattern',pattern:'solid',fgColor:{argb:'FFEFEFF1'}};c.font={bold:true,color:{argb:'FF961821'}};c.alignment={wrapText:true,vertical:'middle'};});};
+  const linha=(valores,monetarias,total=false)=>{const row=aba.addRow(valores);row.height=22;for(const n of monetarias)row.getCell(n).numFmt=moeda;row.eachCell(c=>{c.font={bold:total,color:{argb:total?'FF961821':'FF263243'}};if(total||row.number%2===0)c.fill={type:'pattern',pattern:'solid',fgColor:{argb:total?'FFF3E5E6':'FFFAFAFB'}};});};
+  faixa('BDR CONSTRUART · RESUMO GERAL PATRIMONIAL','FFAF1520');
+  nota('Emitido em: '+meta.emitido+' | Responsável: '+meta.responsavel);
+  nota('Obras/setores: '+meta.obras+' | Período: '+meta.periodo);
+  nota('Filtros: '+meta.filtros);
+  nota('Valores dos registros selecionados. Bens baixados não integram o ativo; cadastros inativados e excluídos não integram o relatório.');
+  faixa('Composição por situação');
+  cab(['Situação','Quantidade','Valor (R$)','Sem valor informado']);
+  for(const [e,t] of dados.estados)linha([atlasResumoRotulo(e),t.qtd,t.centavos/100,t.semValor],[3]);
+  linha(['VALOR PATRIMONIAL ATIVO',dados.total.qtd,dados.total.centavos/100,dados.total.semValor],[3],true);
+  linha(['Baixados (fora do ativo)',dados.baixas.qtd,dados.baixas.centavos/100,dados.baixas.semValor],[3]);
+  aba.addRow([]);
+  faixa('Resumo por obra/setor');
+  cab(['Obra/setor','Qtd. ativos','Em uso (R$)','Estoque (R$)','Manutenção (R$)','Trânsito (R$)','Outros ativos (R$)','Valor ativo (R$)','Qtd. baixados','Baixados (R$)','Ativos sem valor','Baixados sem valor']);
+  const valoresObra=o=>[...dados.previstos.map(e=>(o.estados.get(e)?.centavos||0)/100),[...o.estados].filter(([e])=>!dados.previstos.includes(e)).reduce((s,[e,t])=>s+t.centavos,0)/100];
+  for(const o of dados.obras)linha([o.nome,o.ativo.qtd,...valoresObra(o),o.ativo.centavos/100,o.baixado.qtd,o.baixado.centavos/100,o.ativo.semValor,o.baixado.semValor],[3,4,5,6,7,8,10]);
+  linha(['TOTAL GERAL',dados.total.qtd,...dados.previstos.map(e=>(dados.estados.find(x=>x[0]===e)?.[1].centavos||0)/100),dados.estados.filter(([e])=>!dados.previstos.includes(e)).reduce((s,[e,t])=>s+t.centavos,0)/100,dados.total.centavos/100,dados.baixas.qtd,dados.baixas.centavos/100,dados.total.semValor,dados.baixas.semValor],[3,4,5,6,7,8,10],true);
+  aba.addRow([]);
+  faixa('Resumo por categoria');
+  cab(['Categoria','Qtd. ativos','Valor ativo (R$)','Qtd. baixados','Baixados (R$)','Ativos sem valor','Baixados sem valor']);
+  for(const c of dados.categorias)linha([c.nome.replaceAll('_',' '),c.ativo.qtd,c.ativo.centavos/100,c.baixado.qtd,c.baixado.centavos/100,c.ativo.semValor,c.baixado.semValor],[3,5]);
+  linha(['TOTAL GERAL',dados.total.qtd,dados.total.centavos/100,dados.baixas.qtd,dados.baixas.centavos/100,dados.total.semValor,dados.baixas.semValor],[3,5],true);
+  aba.pageSetup={paperSize:9,orientation:'landscape',fitToPage:true,fitToWidth:1,fitToHeight:0,printArea:'A1:L'+aba.rowCount};
+}
+function atlasResumoGerencialHtml(dados){
+  const moeda=c=>atlasMovMoeda(c/100);
+  const tabela=(cab,linhas)=>atlasMovTabelaDocumento(cab,linhas,'doc-resumo-gerencial');
+  const status=dados.estados.map(([e,t])=>[atlasResumoRotulo(e),t.qtd,moeda(t.centavos),t.semValor]);
+  status.push(['TOTAL PATRIMONIAL ATIVO',dados.total.qtd,moeda(dados.total.centavos),dados.total.semValor],['Baixados (fora do ativo)',dados.baixas.qtd,moeda(dados.baixas.centavos),dados.baixas.semValor]);
+  const obrasLinhas=dados.obras.map(o=>[o.nome,o.ativo.qtd,...dados.previstos.map(e=>moeda(o.estados.get(e)?.centavos||0)),moeda(o.ativo.centavos),o.baixado.qtd,moeda(o.baixado.centavos),o.ativo.semValor]);
+  const categorias=dados.categorias.map(c=>[c.nome,c.ativo.qtd,moeda(c.ativo.centavos),c.baixado.qtd,moeda(c.baixado.centavos),c.ativo.semValor]);
+  return '<section class="doc-section"><h2>Resumo geral patrimonial</h2><p class="doc-info">Valores conforme os filtros. Cadastros inativados ou excluídos não integram o relatório; baixados não integram o total ativo.</p>'+
+    tabela(['Situação','Quantidade','Valor (R$)','Sem valor'],status)+'<h2>Resumo por obra/setor</h2>'+
+    tabela(['Obra','Qtd. ativos','Em uso','Estoque','Manutenção','Trânsito','Valor ativo','Qtd. baixados','Valor baixados','Ativos sem valor'],obrasLinhas)+'<h2>Resumo por categoria</h2>'+
+    tabela(['Categoria','Qtd. ativos','Valor ativo','Qtd. baixados','Valor baixados','Ativos sem valor'],categorias)+'</section>';
+}
+
 function atlasMovDocumentoHtml(detalhado=false){
-  const {lista,cadastros,eventos}=atlasMovDividirConsulta();if(!lista.length)return null;
+  const {lista,cadastros,ativos,baixados,eventos}=atlasMovDividirConsulta();if(!lista.length)return null;
   const m=atlasMovModoRelatorio();
-  const titulo=m==='cadastro'?'RELATÓRIO DE ATIVIDADES PATRIMONIAIS':m==='eventos'?'RELATÓRIO DE MOVIMENTAÇÕES PATRIMONIAIS':'RELATÓRIO CONSOLIDADO · PATRIMÔNIOS E MOVIMENTAÇÕES';
+  const titulo=m==='cadastro'?'RELATÓRIO DE ATIVIDADES PATRIMONIAIS':m==='eventos'?'RELATÓRIO DE MOVIMENTAÇÕES PATRIMONIAIS':'RELATÓRIO PATRIMONIAL';
   const cabe=atlasMovCabecalhoDocumento(lista,titulo);
   const valor=atlasMovTotalValor(cadastros),resumo=atlasMovResumo(lista);
-  const inv=cadastros.length?`<section class="doc-section"><h2>Inventário patrimonial — situação atual</h2><p class="doc-info">Uma linha por bem, inclusive sem movimentação. A origem é a primeira origem de transferência registrada com sequência verificável, não necessariamente a obra inicial de cadastro.</p><div class="doc-resumo">Patrimônios: <b>${cadastros.length}</b> · Obras: <b>${atlasMovResumo(cadastros).obras}</b> · Valor dos bens com valor informado: <b>${valor.qtd?atlasMovEsc(atlasMovMoeda(valor.total)):'Não informado'}</b>${valor.sem?` · Sem valor informado: <b>${valor.sem}</b>`:''}</div>${atlasMovTabelaDocumento(atlasMovInventarioCabecalhos(),cadastros.map(atlasMovInventarioLinha),'doc-inventario')}</section>`:'';
+  const secao=(itens,titulo,nota)=>itens.length?`<section class="doc-section"><h2>${titulo}</h2><p class="doc-info">${nota}</p><div class="doc-resumo">Patrimônios: <b>${itens.length}</b> · Obras: <b>${atlasMovResumo(itens).obras}</b></div>${atlasMovTabelaDocumento(atlasMovInventarioCabecalhos(),itens.map(atlasMovInventarioLinha),'doc-inventario')}<p class="doc-resumo"><b>${titulo}: ${atlasMovEsc(atlasMovMoeda(atlasMovValorRegistros(itens)))}</b></p></section>`:'';
+  const inv=secao(ativos,'Patrimônios ativos','Bens operacionais. Uma linha por bem, inclusive sem movimentação.')+secao(baixados,'Patrimônios baixados','Histórico de baixas; não integra o valor patrimonial ativo.');
+  const conciliacao=cadastros.length?atlasResumoGerencialHtml(atlasResumoDosCadastros(cadastros)):'';
   const mov=eventos.length?`<section class="doc-section"><h2>Movimentações e situações selecionadas</h2><p class="doc-info">Uma linha por registro de evento; o mesmo patrimônio pode aparecer mais de uma vez.</p><div class="doc-resumo">Registros: <b>${eventos.length}</b> · Patrimônios únicos: <b>${atlasMovResumo(eventos).patrimonios}</b> · Obras envolvidas: <b>${atlasMovResumo(eventos).obras}</b></div>${atlasMovTabelaDocumento(atlasMovEventosCabecalhos(),eventos.map(atlasMovEventoLinha),'doc-eventos')}${detalhado?`<h2 class="doc-appendix">Detalhamento das operações</h2>${eventos.map(atlasMovDetalhamentoEvento).join('')}`:''}</section>`:'';
   const css=`@page{size:A4 landscape;margin:9mm;@bottom-right{content:"Página " counter(page) " de " counter(pages);font-size:8px;color:#64748b}}*{box-sizing:border-box}body{font:9px Arial,Helvetica,sans-serif;color:#1b2433;margin:0;-webkit-print-color-adjust:exact;print-color-adjust:exact}.doc-top{margin-bottom:12px;position:relative}.doc-brand{font-size:13px;font-weight:900;color:#b31119;letter-spacing:.2px}.doc-emissao{position:absolute;top:0;right:0;font-size:9px;color:#555}.doc-top h1{font-size:17px;margin:5px 0 8px}.doc-rule{height:3px;background:#ae1320;margin-bottom:10px}.doc-meta{display:grid;grid-template-columns:1fr 1fr;gap:6px 18px;line-height:1.5}.doc-obras,.doc-filtros{margin-top:7px;padding:6px 9px;background:#f6f7f9;border-left:3px solid #b1111c;line-height:1.5;overflow-wrap:anywhere}.doc-section{margin-top:11px}.doc-section h2{font-size:12px;color:#a60f1a;margin:0 0 5px}.doc-info{font-size:8.5px;color:#596272;margin:0 0 7px}.doc-resumo{margin:0 0 9px;font-size:9px}table{border-collapse:collapse;width:100%;table-layout:fixed}th,td{border:1px solid #cfd3d8;padding:5px 4px;text-align:left;vertical-align:top;overflow-wrap:anywhere;word-break:normal}th{font-size:8px;background:#eef1f4;color:#202734;font-weight:800}td{font-size:8px}tr{break-inside:avoid}thead{display:table-header-group}tbody tr:nth-child(even){background:#fafafa}.doc-inventario th:nth-child(1){width:3%}.doc-inventario th:nth-child(2){width:8%}.doc-inventario th:nth-child(3){width:5%}.doc-inventario th:nth-child(4){width:10%}.doc-inventario th:nth-child(5){width:5%}.doc-inventario th:nth-child(6){width:6%}.doc-inventario th:nth-child(7){width:7%}.doc-inventario th:nth-child(8){width:6%}.doc-inventario th:nth-child(9){width:6%}.doc-inventario th:nth-child(10){width:6%}.doc-inventario th:nth-child(11){width:7%}.doc-inventario th:nth-child(12){width:6%}.doc-inventario th:nth-child(13){width:6%}.doc-inventario th:nth-child(14){width:6%}.doc-inventario th:nth-child(15){width:8%}.doc-inventario th:nth-child(16){width:5%}.doc-eventos th:nth-child(1){width:3%}.doc-eventos th:nth-child(2){width:9%}.doc-eventos th:nth-child(3){width:10%}.doc-eventos th:nth-child(4){width:15%}.doc-eventos th:nth-child(5){width:9%}.doc-eventos th:nth-child(6){width:10%}.doc-eventos th:nth-child(7){width:10%}.doc-eventos th:nth-child(8){width:12%}.doc-eventos th:nth-child(9){width:11%}.doc-eventos th:nth-child(10){width:7%}.doc-eventos th:nth-child(11){width:4%}.doc-event-card{break-inside:avoid;border:1px solid #d4d4d4;border-left:3px solid #ad1420;padding:8px 10px;margin:8px 0}.doc-event-card h3{font-size:10px;margin:0 0 6px}.doc-event-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px 12px;font-size:8.5px;line-height:1.4}.doc-appendix{break-before:page;margin-top:0!important}.doc-foot{padding-top:10px;margin-top:10px;border-top:1px solid #ddd;font-size:8px;color:#5b6370}.doc-section+.doc-section{break-before:page}`;
-  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>BDR Construart - ${atlasMovEsc(titulo)}</title><style>${css}</style></head><body>${cabe}${inv}${mov}<footer class="doc-foot">BDR CONSTRUART · Gestão Patrimonial · Informações conforme cadastro e registros disponíveis na data de emissão. Ausência de datas não comprova que o evento ocorreu.</footer></body></html>`;
+  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>BDR Construart - ${atlasMovEsc(titulo)}</title><style>${css}</style></head><body>${cabe}${inv}${mov}${conciliacao}<footer class="doc-foot">BDR CONSTRUART · Gestão Patrimonial · Informações conforme cadastro e registros disponíveis na data de emissão. Ausência de datas não comprova que o evento ocorreu.</footer></body></html>`;
 }
 function atlasMovImprimirInteligente(detalhado=false){
+  if(!atlasRelConsultaPronta(true))return;
   if(!exigirPermissaoRelatoriosBDR('RELATORIOS_EXPORTAR','Você não tem permissão para imprimir relatórios.'))return;
   const html=atlasMovDocumentoHtml(detalhado);if(!html){alert('Nenhum registro encontrado para impressão.');return;}
   const frame=document.createElement('iframe');frame.setAttribute('aria-hidden','true');frame.style.cssText='position:fixed;left:-10000px;top:0;width:1px;height:1px;border:0;opacity:0';document.body.appendChild(frame);
@@ -2089,34 +2239,46 @@ function atlasMovExcelCriarAba(livro,nome,titulo,cabecalhos,linhas,larguras,list
   return aba;
 }
 async function atlasMovExportarExcelInteligente(){
+  if(!atlasRelConsultaPronta(true))return;
   if(!exigirPermissaoRelatoriosBDR('RELATORIOS_EXPORTAR','Você não tem permissão para exportar relatórios.'))return;
-  const {lista,cadastros,eventos}=atlasMovDividirConsulta();if(!lista.length){alert('Nenhum registro encontrado para exportação.');return;}
+  const {lista,cadastros,ativos,baixados,eventos}=atlasMovDividirConsulta();if(!lista.length){alert('Nenhum registro encontrado para exportação.');return;}
   if(!window.ExcelJS){alert('Biblioteca ExcelJS indisponível. Verifique a conexão.');return;}
   const livro=new ExcelJS.Workbook();livro.creator='BDR Construart';livro.created=new Date();
-  if(cadastros.length){
+  const criarAbaPatrimonial=(itens,nome,titulo,rotulo)=>{
+    if(!itens.length)return;
     const campos=atlasMovInventarioCabecalhos();
-    const aba=atlasMovExcelCriarAba(livro,'Patrimônios','RELATÓRIO DE ATIVIDADES PATRIMONIAIS',campos,
-      cadastros.map((m,i)=>{const l=atlasMovInventarioLinha(m,i);const p=atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m;l[8]=atlasMovValorPatrimonio(p);return l;}),
-      [6,22,20,46,18,19,27,20,19,26,26,26,21,27,34,27],cadastros);
-    aba.getColumn(9).numFmt='"R$" #,##0.00;[Red]("R$" #,##0.00)';
-  }
+    const aba=atlasMovExcelCriarAba(livro,nome,titulo,campos,
+      itens.map((m,i)=>{const l=atlasMovInventarioLinha(m,i);const p=atlasMovPatrimoniosPorId.get(String(m.patrimonio_id))||m;l[8]=atlasMovValorPatrimonio(p);return l;}),
+      [6,22,20,46,18,19,27,20,19,26,26,26,21,27,34,27],itens);
+    const moeda='"R$" #,##0.00;[Red]("R$" #,##0.00)';
+    aba.getColumn(9).numFmt=moeda;
+    aba.autoFilter={from:{row:9,column:1},to:{row:9+itens.length,column:campos.length}};
+    const ultima=aba.rowCount+1;
+    aba.mergeCells(ultima,1,ultima,8);
+    aba.getCell(ultima,1).value=rotulo;
+    aba.getCell(ultima,9).value={formula:'ROUND(SUM(I10:I'+(ultima-1)+'),2)',result:atlasMovValorRegistros(itens)};
+    aba.getCell(ultima,9).numFmt=moeda;
+    aba.getRow(ultima).font={bold:true,color:{argb:'FF961821'}};
+    aba.getRow(ultima).height=24;
+    aba.getCell(7,1).value += ' | '+rotulo+': '+atlasMovMoeda(atlasMovValorRegistros(itens));
+    const nota=aba.rowCount+1;aba.mergeCells(nota,1,nota,campos.length);
+    aba.getCell(nota,1).value='Cadastros inativados ou excluídos não integram este relatório. Bens baixados não integram o valor patrimonial ativo.';
+    aba.getRow(nota).height=25;
+  };
+  criarAbaPatrimonial(ativos,'Patrimônios ativos','RELATÓRIO DE PATRIMÔNIOS ATIVOS','VALOR PATRIMONIAL ATIVO');
+  criarAbaPatrimonial(baixados,'Baixados','RELATÓRIO DE PATRIMÔNIOS BAIXADOS','VALOR DOS BENS BAIXADOS (FORA DO ATIVO)');
   if(eventos.length){
     const campos=['Data/hora','Patrimônio','Patrimônio antigo','Descrição','Evento','Origem','Destino','Responsável','Status','Pedido / Remessa','Solicitado por','Aprovado por','Separado por','Enviado por (início)','Despachado por','Recebido por','Solicitação','Aprovação','Separação','Envio','Recebimento','Motorista','Placa','Conferência','Observação','Observação do recebimento'];
     atlasMovExcelCriarAba(livro,'Movimentações','RELATÓRIO DE MOVIMENTAÇÕES PATRIMONIAIS',campos,eventos.map(atlasMovExcelEventoLinha),
       [24,22,21,46,22,32,32,28,21,22,28,26,26,26,26,26,24,24,24,24,24,24,18,24,55,55],eventos);
   }
+  if(cadastros.length)atlasResumoExcel(livro,atlasResumoDosCadastros(cadastros),{emitido:new Date().toLocaleString('pt-BR',{timeZone:'America/Cuiaba'}),responsavel:atlasMovEmitente(),obras:atlasMovIdentificacoesFiltro().texto,periodo:atlasMovPeriodoFiltro(),filtros:atlasMovFiltroDescricao()});
   const buffer=await livro.xlsx.writeBuffer(),url=URL.createObjectURL(new Blob([buffer],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
-  const a=document.createElement('a');a.href=url;a.download=`BDR_Relatorio_${atlasMovModoRelatorio()==='cadastro'?'Patrimonial':atlasMovModoRelatorio()==='eventos'?'Movimentacoes':'Consolidado'}.xlsx`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+  const tipoArquivo=atlasMovModoRelatorio()==='eventos'?'Relatorio_Movimentacoes':baixados.length&&!ativos.length&&!eventos.length?'Patrimonios_Baixados':'Relatorio_Patrimonial';
+  const a=document.createElement('a');a.href=url;a.download=atlasResumoNomeArquivo(tipoArquivo,[...atlasMovSelecoes.obras])+'.xlsx';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
 }
 
-async function atlasCarregarMovimentacoes(){
-  const aviso=document.getElementById('atlasMovAviso');
-  const usuario=usuarioAtualRelatoriosBDR();
-  const todas=temPermissaoRelatoriosBDR('RELATORIOS_TODAS_OBRAS',usuario)||temPermissaoRelatoriosBDR('TODAS_OBRAS_VER',usuario);
-  const ids=new Set(obras.map(o=>String(o.id)));
-  // Mostra os cadastros enquanto o histórico carrega. Quando termina,
-  // a seleção neutra de tipos mostra ambas as fontes automaticamente.
-  atlasMovDados=[];atlasMovTrajetos=new Map();atlasMovRemetentesPorEvento=new Map();atlasMovBaixasAuditadas=new Map();atlasMovErroAuditoriaBaixas=null;
+function atlasMovMontarCadastros(){
   atlasMovCadastroDados=patrimonios.map(p=>({
     ...p,id:-(2000000000+Number(p.id)),patrimonio_id:p.id,
     origem_registro:'CADASTRO_PATRIMONIAL',
@@ -2124,11 +2286,14 @@ async function atlasCarregarMovimentacoes(){
     obra_origem_id:p.obra_id,obra_destino_id:p.obra_id,
     responsavel:p.responsavel||null,usuario_cadastro:p.usuario_cadastro||null,
     data_cadastro:p.data_cadastro||p.created_at||null,
-    status:p.status||'SEM_STATUS'
+    status:window.AtlasPatrimonial.status(p)||'SEM_STATUS'
   }));
-  atlasMovPovoarFiltros();atlasMovPagina=1;atlasRenderMov();
-  if(aviso)aviso.textContent=`${atlasMovCadastroDados.length} patrimônios disponíveis. Carregando também o histórico de movimentações...`;
-  // Independente do histórico de remessas: o cadastro já pode exibir a baixa auditada.
+}
+async function atlasCarregarMovimentacoes(){
+  const ids=new Set(obras.map(o=>String(o.id)));
+  atlasMovDados=[];atlasMovTrajetos=new Map();atlasMovRemetentesPorEvento=new Map();atlasMovBaixasAuditadas=new Map();atlasMovErroAuditoriaBaixas=null;
+  // A auditoria não deve ser presumida enquanto o histórico está carregando.
+  if(!ids.size){atlasMovErro=null;atlasRelEstadoHist='pronto';atlasMovPovoarFiltros();atlasRenderMov();return;}
   await atlasMovCarregarBaixasAuditadas();
   const registros=[];let offset=0;const limite=500;
   try{
@@ -2190,6 +2355,7 @@ async function atlasCarregarMovimentacoes(){
       observacao:atlasMovAuditoriaBaixa(p)?.observacao||'Situação atual: BAIXADO. Sem movimentação separada de baixa registrada.'
     }));
     atlasMovDados=[...registros,...remessas,...baixados].filter(m=>{
+      if(!atlasMovEventoOperacional(m))return false;
       const o=String(m.obra_origem_id),d=String(m.obra_destino_id);
       if(!(ids.has(o)||ids.has(d)))return false;
       return true;
@@ -2198,11 +2364,11 @@ async function atlasCarregarMovimentacoes(){
     atlasMovReconstruirRemetentes();
     atlasMovReconstruirTrajetos();
     atlasMovErro=falhaRemessas;
-    if(aviso)aviso.textContent=`${atlasMovCadastroDados.length} patrimônios cadastrados e ${atlasMovDados.filter(m=>m.origem_registro!=='PATRIMONIO_BAIXADO').length} eventos disponíveis para consulta. A consulta inicial inclui cadastros e movimentações; use os filtros para restringir.`+(falhaRemessas?' ATENÇÃO: remessas diretas não puderam ser consultadas: '+(falhaRemessas.message||falhaRemessas):'')+(atlasMovErroAuditoriaBaixas?' ATENÇÃO: consulta de auditoria de baixas indisponível. Verifique as permissões de leitura.':'');
-  }catch(e){atlasMovDados=[];atlasMovErro=e;if(aviso)aviso.textContent='Cadastro disponível; não foi possível carregar o histórico: '+(e.message||e);console.error(e);}
-  await atlasMovCarregarFotos();
-  atlasMovPovoarFiltros();atlasMovPagina=1;atlasRenderMov();
+  }catch(e){atlasMovDados=[];atlasMovErro=e;console.error('Relatórios: falha no histórico',e);}
+  atlasRelEstadoHist=atlasMovErro?'erro':'pronto';
+  atlasMovPovoarFiltros();atlasRenderMov(true);
 }
+
 function renderizarMovimentacoes(){atlasRenderMov();}
 
 function limparFiltros(){
@@ -2234,33 +2400,42 @@ function usuarioAtualRelatorio(){
   }catch(e){ return null; }
 }
 
-function obraUnicaSelecionadaRelatorio(){
-  const marcadas = obrasSelecionadasSienge();
-  if(marcadas.length > 1) return null;
-  const obraId = marcadas.length === 1 ? marcadas[0] : valor("filtroObra");
-  if(!obraId) return null;
-  return obras.find(o => String(o.id) === String(obraId)) || null;
+// A assinatura segue a seleção patrimonial, nunca os checkboxes do Sienge.
+function idsObrasRelatorioPatrimonial(){
+  if(atlasObrasFiltradas.size) return [...atlasObrasFiltradas];
+  const id=valor("filtroObra");
+  if(id) return [id];
+  return obras.length===1?[String(obras[0].id)]:[];
 }
+function obraUnicaSelecionadaRelatorio(){
+  const ids=idsObrasRelatorioPatrimonial();
+  return ids.length===1 ? obras.find(o=>String(o.id)===ids[0])||null : null;
+}
+let contextoConferenciaPatrimonial=null;
+let conferenciaSalvando=false;
+let conferenciaAposSelecionarObra=false;
+const DECLARACAO_RESPONSABILIDADE_PATRIMONIAL="Confirmo que conferi a relação dos patrimônios vinculados à obra/setor indicada, considerando as situações registradas, e assumo a responsabilidade pela guarda e controle dos bens relacionados.";
 
 function codigoPatrimonioConferencia(p){
-  return String(p?.codigo_qr || p?.codigo_bem || p?.etiqueta || p?.id || "");
+  return String(p?.codigo_qr || p?.codigo_bem || p?.etiqueta || p?.codigo_antigo || p?.id || "");
 }
 
-function snapshotPatrimoniosConferencia(){
-  return filtradosAtuais.map(p => {
+function snapshotPatrimoniosConferencia(lista=filtradosAtuais){
+  return lista.map(p => {
     const obra = obras.find(o => String(o.id) === String(p.obra_id));
     return {
       id:p.id || null,
       codigo:codigoPatrimonioConferencia(p),
+      codigo_antigo:p.codigo_antigo || null,
       nome:p.nome_bem || null,
       tipo:p.tipo_item || null,
-      status:p.status || null,
+      status:window.AtlasPatrimonial.status(p),
       obra_id:p.obra_id || null,
       obra:obra ? `${obra.codigo_obra || obra.codigo_sienge || "-"} - ${obra.nome || "-"}` : (p.localizacao || null),
       marca:p.marca || null,
       modelo:p.modelo || null,
       numero_serie:p.numero_serie || p.placa || null,
-      valor:p.valor_aquisicao ?? p.valor ?? null,
+      valor:window.AtlasPatrimonial.valor(p),
       data_cadastro:p.data_cadastro || p.created_at || null,
       cadastrado_por:p.usuario_cadastro || p.cadastrado_por || null
     };
@@ -2270,9 +2445,15 @@ function snapshotPatrimoniosConferencia(){
 function assinaturaCorrespondeAoRelatorio(c){
   const itens = Array.isArray(c?.patrimonios_json) ? c.patrimonios_json : [];
   if(itens.length !== filtradosAtuais.length) return false;
-  const atuais = filtradosAtuais.map(codigoPatrimonioConferencia).sort();
-  const assinados = itens.map(i => String(i?.codigo || i?.id || "")).sort();
-  return atuais.every((codigo, indice) => codigo === assinados[indice]);
+  if(itens[0]?.termo_responsabilidade===true && !modoRelatorioHistorico){
+    const limpo=itens.map(({termo_responsabilidade,declaracao_responsabilidade,...item})=>item);
+    return chaveSnapshotConferencia(limpo)===chaveSnapshotConferencia(snapshotPatrimoniosConferencia());
+  }
+  // Uma assinatura antiga não pode validar uma relação cujo valor ou status mudou.
+  const chave=(codigo,status,obra,valor)=>JSON.stringify([String(codigo),String(status||"").trim().toUpperCase(),String(obra??""),window.AtlasPatrimonial.numero(valor)]);
+  const atuais = filtradosAtuais.map(p=>chave(codigoPatrimonioConferencia(p),statusPatrimonioRelatorio(p),p.obra_id,valorNumericoRelatorio(p))).sort();
+  const assinados = itens.map(i=>chave(i?.codigo || i?.id || "",i?.status,i?.obra_id,i?.valor)).sort();
+  return atuais.every((item, indice) => item === assinados[indice]);
 }
 
 function redimensionarCanvasAssinatura(){
@@ -2320,34 +2501,77 @@ function prepararEventosCanvasAssinatura(){
   canvas.dataset.pronto="SIM";
 }
 
-function abrirConferenciaPatrimonial(){
-  /*
-   * Segurança em duas camadas:
-   * 1. o botão fica oculto sem a permissão;
-   * 2. esta função também bloqueia chamadas manuais pelo console.
-   */
-  if(!exigirPermissaoRelatoriosBDR(
-    "PATRIMONIO_CONFERIR_RELATORIO",
-    "Você não tem permissão para registrar conferência patrimonial."
-  )) return;
-
-  if(filtradosAtuais.length===0){alert("Nenhum patrimônio encontrado para conferir.");return}
+function chaveSnapshotConferencia(lista){
+  return JSON.stringify(lista.map(item=>JSON.stringify(Object.fromEntries(Object.entries(item).sort(([a],[b])=>a.localeCompare(b))))).sort());
+}
+function abrirConferenciaPatrimonial(deMovimentacoes=false){
+  if(!atlasRelConsultaPronta())return;
+  if(!exigirPermissaoRelatoriosBDR("PATRIMONIO_CONFERIR_RELATORIO","Você não tem permissão para registrar conferência patrimonial."))return;
+  if(conferenciaSalvando)return;
+  if(modoRelatorioHistorico){alert("Volte ao relatório atual antes de registrar uma nova assinatura.");return;}
+  // Movimentações não são inventário; pedir a obra explicitamente no seletor patrimonial.
+  if(deMovimentacoes || !obraUnicaSelecionadaRelatorio()){
+    if(!obras.length){alert("Nenhuma obra autorizada disponível.");return;}
+    conferenciaAposSelecionarObra=true;
+    atlasAbrirModalObras();
+    return;
+  }
   const obra=obraUnicaSelecionadaRelatorio();
-  if(!obra){alert("Selecione apenas uma obra/setor antes de registrar a conferência.");return}
-  document.getElementById("confObraNome").textContent=`${obra.codigo_obra || obra.codigo_sienge || "-"} - ${obra.nome || "-"}`;
-  document.getElementById("confQuantidade").textContent=`${filtradosAtuais.length} patrimônio(s)`;
-  const usuario=usuarioAtualRelatorio() || {};
-  document.getElementById("confResponsavelNome").value=usuario.nome || usuario.usuario || "";
-  document.getElementById("confResponsavelCargo").value=usuario.cargo || "";
-  document.getElementById("confResponsavelFuncao").value="Responsável pela conferência";
+  const lista=filtradosAtuais;
+  if(!lista.length){alert("Nenhum patrimônio encontrado para conferir nesta obra.");return;}
+  if(lista.some(p=>String(p.obra_id)!==String(obra.id) || !window.AtlasPatrimonial.ativo(p))){
+    alert("A assinatura de responsabilidade exige somente patrimônios ativos da obra selecionada. Ajuste os filtros.");return;
+  }
+  const snapshot=snapshotPatrimoniosConferencia(lista);
+  const totalObra=patrimonios.filter(p=>String(p.obra_id)===String(obra.id)&&window.AtlasPatrimonial.ativo(p)).length;
+  contextoConferenciaPatrimonial={obra,snapshot,totalObra,periodoInicio:valor("dataInicio")||null,periodoFim:valor("dataFim")||null};
+  document.getElementById("confObraNome").textContent=atlasNomeObra(obra);
+  document.getElementById("confQuantidade").textContent=`${snapshot.length} de ${totalObra} patrimônio(s) ativo(s)`;
+  document.getElementById("confEscopo").textContent=snapshot.length===totalObra?"Relação completa de patrimônios ativos da obra.":"Relação parcial: a responsabilidade abrange somente os bens apresentados, não todos os bens da obra.";
+  const itens=document.getElementById("confListaPatrimonios");
+  itens.innerHTML=snapshot.map((p,i)=>`<tr><td>${i+1}</td><td>${escaparHtmlRelatorio(p.codigo)}</td><td>${escaparHtmlRelatorio(p.nome||'-')}</td><td>${escaparHtmlRelatorio(p.status||'-')}</td><td>${escaparHtmlRelatorio([p.marca,p.modelo,p.numero_serie].filter(Boolean).join(' / ')||'-')}</td></tr>`).join('');
+  document.getElementById("confRevisarLista").open=false;
+  document.getElementById("confResponsavelNome").value="";
+  document.getElementById("confResponsavelCargo").value="";
+  document.getElementById("confResponsavelFuncao").value="Responsável pela guarda e controle patrimonial";
   document.getElementById("confObservacao").value="";
+  document.getElementById("confAceiteResponsabilidade").checked=false;
+  document.getElementById("confDeclaracao").textContent=DECLARACAO_RESPONSABILIDADE_PATRIMONIAL;
+  assinaturaCanvasVazia=true;
   const modal=document.getElementById("modalConferenciaPatrimonial");
   modal.classList.add("ativo");modal.setAttribute("aria-hidden","false");
-  setTimeout(()=>{prepararEventosCanvasAssinatura();redimensionarCanvasAssinatura();document.getElementById("confResponsavelNome")?.focus()},80);
+  prepararEventosCanvasAssinatura();redimensionarCanvasAssinatura();
+  document.getElementById("confResponsavelNome")?.focus();
 }
 function fecharConferenciaPatrimonial(){
+  if(conferenciaSalvando)return;
   const modal=document.getElementById("modalConferenciaPatrimonial");
-  if(!modal)return;modal.classList.remove("ativo");modal.setAttribute("aria-hidden","true");finalizarAssinaturaConferencia();
+  if(!modal)return;
+  modal.classList.remove("ativo");modal.setAttribute("aria-hidden","true");finalizarAssinaturaConferencia();
+  contextoConferenciaPatrimonial=null;
+}
+// Releitura antes de gravar: não assinar silenciosamente uma relação desatualizada.
+async function validarContextoConferencia(ctx){
+  const usuario=usuarioAtualRelatoriosBDR();
+  if(!(Number(usuario?.id)===1 && usuario?.owner_sistema===true)){
+    const vinculo=await db().from('usuario_obras').select('obra_id').eq('usuario_id',Number(usuario?.id)||0).eq('obra_id',ctx.obra.id).limit(1);
+    if(vinculo.error)throw vinculo.error;
+    if(!vinculo.data?.length)throw new Error('Você não possui mais acesso a esta obra.');
+  }
+  const atuais=[];
+  const tamanho=500;
+  for(let inicio=0;;inicio+=tamanho){
+    const {data,error}=await db().from('patrimonio').select('*').eq('obra_id',ctx.obra.id).order('id',{ascending:true}).range(inicio,inicio+tamanho-1);
+    if(error)throw error;
+    atuais.push(...(data||[]));
+    if((data||[]).length<tamanho)break;
+  }
+  const ativos=atuais.filter(window.AtlasPatrimonial.ativo);
+  const ids=new Set(ctx.snapshot.map(p=>String(p.id)));
+  const selecionados=ativos.filter(p=>ids.has(String(p.id)));
+  if(ativos.length!==ctx.totalObra || chaveSnapshotConferencia(snapshotPatrimoniosConferencia(selecionados))!==chaveSnapshotConferencia(ctx.snapshot)){
+    throw new Error('A relação de patrimônios mudou desde a consulta. Cancele, atualize a página e confira novamente antes de assinar.');
+  }
 }
 
 function dataBRCompacta(d){return d.toLocaleDateString("pt-BR",{timeZone:"America/Cuiaba",day:"2-digit",month:"2-digit",year:"numeric"}).replaceAll("/","")}
@@ -2395,35 +2619,45 @@ async function salvarConferenciaPatrimonial(){
     "Você não tem permissão para salvar esta conferência."
   )) return;
 
-  const obra=obraUnicaSelecionadaRelatorio();
+  if(conferenciaSalvando)return;
+  const ctx=contextoConferenciaPatrimonial;
+  const obra=ctx?.obra;
   const nome=valor("confResponsavelNome");
   const cargo=valor("confResponsavelCargo");
   const funcao=valor("confResponsavelFuncao");
   const observacao=valor("confObservacao");
   const usuario=usuarioAtualRelatorio()||{};
   const botao=document.getElementById("btnSalvarConferencia");
-  if(!obra){alert("Selecione apenas uma obra/setor.");return}
+  if(!obra || !ctx.snapshot.length){alert("Abra novamente a conferência da obra.");return}
   if(!nome){alert("Informe o nome do responsável.");return}
   if(!cargo){alert("Informe o cargo do responsável.");return}
   if(!funcao){alert("Informe a função na conferência.");return}
-  if(assinaturaCanvasVazia){alert("Peça ao responsável para assinar.");return}
-  const snapshot=snapshotPatrimoniosConferencia();
-  botao.disabled=true;botao.textContent="Salvando...";
+  if(!document.getElementById("confAceiteResponsabilidade").checked){alert("O responsável deve confirmar a declaração de responsabilidade.");return;}
+  if(assinaturaCanvasVazia){alert("Peça ao responsável para assinar.");return;}
+  const assinatura=exportarAssinaturaRecortada();
+  if(!assinatura){alert("Assinatura vazia. Peça ao responsável para assinar.");return;}
+  const snapshot=ctx.snapshot.map((p,i)=>({...p,termo_responsabilidade:true,...(i===0?{declaracao_responsabilidade:DECLARACAO_RESPONSABILIDADE_PATRIMONIAL}:{})}));
+  conferenciaSalvando=true;
+  botao.disabled=true;botao.textContent="Validando e salvando...";
   try{
+    const sessao=await db().auth.getSession();
+    if(sessao.error)throw sessao.error;
+    if(!sessao.data?.session?.user)throw new Error("Para registrar a assinatura, entre com o acesso seguro do Atlas. O login legado não pode gravar termos.");
+    await validarContextoConferencia(ctx);
     let resultado=null;
     for(let tentativa=0;tentativa<3;tentativa++){
       const codigo=await gerarCodigoConferencia(obra);
       resultado=await db().from("conferencias_patrimoniais").insert([{
-        empresa_id:usuario.empresa_id || obra.empresa_id || null,
+        empresa_id:obra.empresa_id || usuario.empresa_id || null,
         obra_id:Number(obra.id),
         codigo_conferencia:codigo,
-        periodo_inicio:valor("dataInicio") || null,
-        periodo_fim:valor("dataFim") || null,
+        periodo_inicio:ctx.periodoInicio,
+        periodo_fim:ctx.periodoFim,
         quantidade_patrimonios:snapshot.length,
         responsavel_nome:nome,
         responsavel_cargo:cargo,
         responsavel_funcao:funcao,
-        assinatura_base64:exportarAssinaturaRecortada(),
+        assinatura_base64:assinatura,
         criado_por_usuario_id:usuario.id || usuario.usuario_id || null,
         criado_por_nome:usuario.nome || usuario.usuario || "SISTEMA",
         patrimonios_json:snapshot,
@@ -2434,17 +2668,22 @@ async function salvarConferenciaPatrimonial(){
       if(String(resultado.error.code)!=="23505")throw resultado.error;
     }
     if(resultado?.error)throw resultado.error;
-    conferenciaAtualRelatorio=resultado.data;
-    aplicarConferenciaNaImpressao(conferenciaAtualRelatorio);
+    conferenciaSalvando=false;
     fecharConferenciaPatrimonial();
-    const imprimirAgora=confirm(
-      `Conferência registrada e salva!\n\n${resultado.data.codigo_conferencia}\n${snapshot.length} patrimônio(s).\n\nDeseja imprimir o relatório assinado agora?`
-    );
-    if(imprimirAgora) setTimeout(imprimirRelatorio,120);
+    // Open exactly the saved document, not a mutable current report.
+    exibirRelatorioAssinado(resultado.data);
+    if(temPermissaoRelatoriosBDR("RELATORIOS_EXPORTAR")){
+      const imprimirAgora=await confirmarRelatorioAtlas(`Termo registrado: ${resultado.data.codigo_conferencia}\n${snapshot.length} patrimônio(s).\n\nImprima duas vias no diálogo de impressão: uma para quem entrega e outra para quem recebe. Também é possível salvar em PDF.`,"Termo de responsabilidade salvo","Imprimir termo","Agora não");
+      if(imprimirAgora) await imprimirRelatorio();
+    }else{
+      alert(`Termo registrado: ${resultado.data.codigo_conferencia}. O documento está no histórico. A impressão exige permissão de exportação.`);
+    }
   }catch(error){
-    console.error(error);alert("Não foi possível registrar: "+(error?.message || error));
+    console.error(error);
+    const mensagem=String(error?.message||error);
+    alert(String(error?.code)==="42501"||/permission denied|row-level security/i.test(mensagem)?"Não foi possível registrar: verifique se o acesso seguro está ativo e se você possui permissão de assinatura nesta obra.":"Não foi possível registrar: "+mensagem);
   }finally{
-    botao.disabled=false;botao.textContent="✓ Confirmar conferência";
+    conferenciaSalvando=false;botao.disabled=false;botao.textContent="✓ Confirmar assinatura";
   }
 }
 
@@ -2464,14 +2703,18 @@ async function abrirRelatoriosAssinados(){
   try{
     const usuario=usuarioAtualRelatorio()||{};
     let consulta=db().from("conferencias_patrimoniais").select("*").eq("status","CONFERIDO").order("conferido_em",{ascending:false}).limit(100);
-    if(usuario.empresa_id)consulta=consulta.eq("empresa_id",usuario.empresa_id);
+    if(!(Number(usuario.id)===1 && usuario.owner_sistema===true)){
+      const ids=obras.map(o=>o.id);
+      if(!ids.length){window.__atlasRelatoriosAssinados=[];if(lista)lista.textContent="Nenhuma obra autorizada disponível.";return;}
+      consulta=consulta.in("obra_id",ids);
+    }
     const {data,error}=await consulta;if(error)throw error;
     window.__atlasRelatoriosAssinados=data||[];
     if(!lista)return;
     if(!data?.length){lista.innerHTML='<div class="atlas-assinados-vazio">Nenhum relatório assinado foi encontrado.</div>';return}
     lista.innerHTML=data.map((c,indice)=>{
       const obra=obras.find(o=>String(o.id)===String(c.obra_id));
-      const obraNome=obra?`${obra.codigo_obra||obra.codigo_sienge||"-"} - ${obra.nome||"-"}`:`Obra/setor ID ${c.obra_id||"-"}`;
+      const obraNome=c.patrimonios_json?.[0]?.obra || (obra?atlasNomeObra(obra):`Obra/setor ID ${c.obra_id||"-"}`);
       return `<article class="atlas-assinado-item">
         <div><h4>${escaparHtmlRelatorio(c.codigo_conferencia||"Conferência")}</h4>
         <p><b>${escaparHtmlRelatorio(obraNome)}</b></p>
@@ -2488,13 +2731,17 @@ async function abrirRelatorioAssinado(indice,imprimir=false){
   const c=(window.__atlasRelatoriosAssinados||[])[indice];
   if(!c)return;
   fecharRelatoriosAssinados();
-
+  exibirRelatorioAssinado(c,imprimir);
+}
+function exibirRelatorioAssinado(c,imprimir=false){
   const snapshot=Array.isArray(c.patrimonios_json)?c.patrimonios_json:[];
   if(!snapshot.length){
     alert("Esta conferência não possui a fotografia dos patrimônios salva.");
     return;
   }
 
+  clearTimeout(window.__atlasTimerConferencia);
+  atlasRelTab('patrimonios');
   modoRelatorioHistorico=true;
   conferenciaAtualRelatorio=c;
 
@@ -2503,6 +2750,7 @@ async function abrirRelatorioAssinado(indice,imprimir=false){
     id:i.id ?? `HIST-${indice+1}`,
     codigo_qr:i.codigo || null,
     codigo_bem:i.codigo || null,
+    codigo_antigo:i.codigo_antigo || null,
     etiqueta:i.codigo || null,
     nome_bem:i.nome || "-",
     tipo_item:i.tipo || "OUTRO",
@@ -2521,13 +2769,18 @@ async function abrirRelatorioAssinado(indice,imprimir=false){
     cadastrado_por:i.cadastrado_por || null
   }));
 
-  paginaRelatorioAtual=1;
-  renderizarTodosItensParaImpressao();
+  resetarPaginaRelatorio();
+  atualizarKPIsRelatorio();
+  atualizarVisibilidadeObraRelatorio();
+  renderizarTabelaPaginaRelatorio();
+  atualizarCabecalhoDocumentoRelatorio();
   document.getElementById("resumo").textContent=`Fotografia oficial assinada: ${snapshot.length} patrimônio(s)`;
   document.getElementById("relatorioDocTotal").textContent=String(snapshot.length);
+  const campoValorHistorico=document.getElementById("relatorioDocValorAtivoCampo");
+  if(campoValorHistorico) campoValorHistorico.hidden=true;
   document.getElementById("relatorioDocPeriodo").textContent=(c.periodo_inicio||c.periodo_fim)
-    ? `${c.periodo_inicio ? formatarData(c.periodo_inicio) : "Início"} até ${c.periodo_fim ? formatarData(c.periodo_fim) : "Hoje"}`
-    : "Todos os registros no momento da conferência";
+    ? `${c.periodo_inicio ? String(c.periodo_inicio).slice(0,10).split('-').reverse().join('/') : "Início"} até ${c.periodo_fim ? String(c.periodo_fim).slice(0,10).split('-').reverse().join('/') : "Data da conferência"}`
+    : "Sem filtro de período na conferência";
   document.getElementById("relatorioDocEmissao").textContent=`Conferido em ${formatarDataConferencia(c.conferido_em||c.created_at)}`;
 
   const aviso=document.getElementById("avisoHistoricoConferencia");
@@ -2536,7 +2789,7 @@ async function abrirRelatorioAssinado(indice,imprimir=false){
     aviso.innerHTML=`<strong>📸 Relatório histórico assinado</strong>
       Esta é a fotografia oficial de ${snapshot.length} patrimônio(s) no momento da conferência
       <b>${escaparHtmlRelatorio(c.codigo_conferencia||"")}</b>. Movimentações posteriores não alteram este documento.
-      <br><button type="button" onclick="voltarRelatorioAtual()">← Voltar ao relatório atual</button>`;
+      <br>${temPermissaoRelatoriosBDR("RELATORIOS_EXPORTAR")?'<button type="button" onclick="imprimirRelatorio()">🖨 Imprimir termo / salvar PDF</button> ':''}<button type="button" onclick="voltarRelatorioAtual()">← Voltar ao relatório atual</button>`;
   }
 
   aplicarConferenciaNaImpressao(c,true);
@@ -2574,6 +2827,10 @@ function aplicarConferenciaNaImpressao(c,forcarHistorico=false){
   const imagem=document.getElementById("relatorioAssinaturaImagem");
   const imagemVisto=document.getElementById("relatorioVistoImagem");
   const imagemVistoAntes=document.getElementById("relatorioVistoAntesImagem");
+  const tituloDocumento=document.getElementById("relatorioDocTitulo");
+  const descricaoDocumento=document.getElementById("relatorioDocDescricao");
+  if(tituloDocumento)tituloDocumento.textContent="RELATÓRIO DE ATIVIDADES PATRIMONIAIS";
+  if(descricaoDocumento)descricaoDocumento.textContent="Relação dos patrimônios cadastrados no Atlas/BDR, contendo data, valor, identificação, usuário responsável e obra/setor de lançamento.";
 
   if(!c || (!forcarHistorico && !assinaturaCorrespondeAoRelatorio(c)) || !c.assinatura_base64){
     bloco?.classList.remove("ativo");
@@ -2585,6 +2842,20 @@ function aplicarConferenciaNaImpressao(c,forcarHistorico=false){
     return false;
   }
 
+  const termo=c.patrimonios_json?.[0]?.termo_responsabilidade===true;
+  if(termo){
+    if(tituloDocumento)tituloDocumento.textContent="TERMO DE ENTREGA E RESPONSABILIDADE PATRIMONIAL";
+    if(descricaoDocumento)descricaoDocumento.textContent="Relação dos bens vinculados à obra indicada, conforme registro no momento da assinatura. Documento destinado a quem entrega e ao responsável pelo recebimento.";
+  }
+  document.getElementById("relatorioEntregaDados").hidden=!termo;
+  document.getElementById("relatorioEntreguePor").textContent=c.criado_por_nome||"-";
+  document.getElementById("relatorioObservacaoCampo").hidden=!c.observacao;
+  document.getElementById("relatorioObservacaoTermo").textContent=c.observacao||"";
+  document.getElementById("relatorioRecebedorLegenda").hidden=!termo;
+  const declaracao=document.getElementById("relatorioDeclaracaoResponsabilidade");
+  declaracao.hidden=!termo;
+  declaracao.textContent=termo?(c.patrimonios_json[0].declaracao_responsabilidade||DECLARACAO_RESPONSABILIDADE_PATRIMONIAL):"";
+  document.getElementById("relatorioTituloConferencia").textContent=termo?"REGISTRO DE RECEBIMENTO E RESPONSABILIDADE":"CONFERÊNCIA PATRIMONIAL";
   document.getElementById("relatorioAssinaturaNomeFinal").textContent=c.responsavel_nome || "-";
   document.getElementById("relatorioAssinaturaCargo").textContent=c.responsavel_cargo || "-";
   document.getElementById("relatorioAssinaturaFuncao").textContent=c.responsavel_funcao || "-";
@@ -2651,7 +2922,8 @@ function mostrarSituacaoUltimaConferencia(c){
 }
 
 async function carregarConferenciaCompativel(){
-  if(modoRelatorioHistorico)return;
+  if(modoRelatorioHistorico || !temPermissaoRelatoriosBDR("PATRIMONIO_CONFERIR_RELATORIO"))return;
+  const chaveConsulta=chaveSnapshotConferencia(snapshotPatrimoniosConferencia());
   conferenciaAtualRelatorio=null;
   aplicarConferenciaNaImpressao(null);
   const obra=obraUnicaSelecionadaRelatorio();
@@ -2663,6 +2935,7 @@ async function carregarConferenciaCompativel(){
   try{
     const {data,error}=await db().from("conferencias_patrimoniais").select("*").eq("obra_id",obra.id).eq("status","CONFERIDO").order("conferido_em",{ascending:false}).limit(20);
     if(error)throw error;
+    if(modoRelatorioHistorico || String(obraUnicaSelecionadaRelatorio()?.id)!==String(obra.id) || chaveConsulta!==chaveSnapshotConferencia(snapshotPatrimoniosConferencia()))return;
     const lista=data||[];
     const ultima=lista[0]||null;
     mostrarSituacaoUltimaConferencia(ultima);
@@ -2687,18 +2960,18 @@ function renderizarTodosItensParaImpressao(){
     const tipo=String(p.tipo_item||"OUTRO").toUpperCase();
     corpo.innerHTML+=`<tr>
       <td class="relatorio-numero-linha">${indice+1}</td>
-      <td>${identificacaoInteligenteRelatorio(p)}</td>
-      <td>${p.nome_bem || "-"}</td>
+      <td>${escaparHtmlRelatorio(identificacaoInteligenteRelatorio(p))}</td>
+      <td>${escaparHtmlRelatorio(p.nome_bem || "-")}</td>
       <td>${tipo==="MAQUINA" ? "MÁQUINA PESADA" : tipo.replaceAll("_"," ")}</td>
-      <td><span class="status ${p.status || ""}">${String(p.status || "-").replaceAll("_"," ")}</span></td>
-      <td class="coluna-obra-relatorio">${obraObj ? `${obraObj.codigo_obra || obraObj.codigo_sienge || "-"} - ${obraObj.nome || "-"}` : (p.localizacao || "-")}</td>
-      <td>${p.marca || "-"}</td><td>${p.modelo || "-"}</td><td>${p.numero_serie || p.placa || "-"}</td>
-      <td>${valorPatrimonioRelatorio(p)}</td><td>${formatarDataHoraCadastroPatrimonio(p)}</td><td>${p.usuario_cadastro || p.cadastrado_por || "-"}</td>
+      <td><span class="status ${statusPatrimonioRelatorio(p)}">${statusPatrimonioRelatorio(p).replaceAll("_"," ")}</span></td>
+      <td class="coluna-obra-relatorio">${modoRelatorioHistorico ? escaparHtmlRelatorio(p.localizacao||"-") : (obraObj ? `${obraObj.codigo_obra || obraObj.codigo_sienge || "-"} - ${obraObj.nome || "-"}` : (p.localizacao || "-"))}</td>
+      <td>${escaparHtmlRelatorio(p.marca || "-")}</td><td>${escaparHtmlRelatorio(p.modelo || "-")}</td><td>${escaparHtmlRelatorio(p.numero_serie || p.placa || "-")}</td>
+      <td>${valorPatrimonioRelatorio(p)}</td><td>${formatarDataHoraCadastroPatrimonio(p)}</td><td>${escaparHtmlRelatorio(p.usuario_cadastro || p.cadastrado_por || "-")}</td>
     </tr>`;
   });
 }
 /* Dialogo institucional Atlas: evita confirmacoes nativas do navegador. */
-function confirmarRelatorioAtlas(mensagem, titulo="Confirmação do relatório"){
+function confirmarRelatorioAtlas(mensagem, titulo="Confirmação do relatório",textoSim="Continuar",textoNao="Cancelar"){
   return new Promise(resolve=>{
     const anterior=document.getElementById("atlasDialogoRelatorio");
     if(anterior) anterior.remove();
@@ -2712,6 +2985,8 @@ function confirmarRelatorioAtlas(mensagem, titulo="Confirmação do relatório")
     </section>`;
     fundo.querySelector("#atlasDialogoTitulo").textContent=titulo;
     fundo.querySelector("#atlasDialogoMensagem").textContent=mensagem;
+    fundo.querySelector('[data-resposta="sim"]').textContent=textoSim;
+    fundo.querySelector('[data-resposta="nao"]').textContent=textoNao;
     document.body.appendChild(fundo);
     const anteriorFoco=document.activeElement;
     const concluir=(valor)=>{document.removeEventListener("keydown",tecla);fundo.remove();anteriorFoco?.focus?.();resolve(valor)};
@@ -2723,11 +2998,12 @@ function confirmarRelatorioAtlas(mensagem, titulo="Confirmação do relatório")
   });
 }
 async function imprimirRelatorio(){
+  if(!atlasRelConsultaPronta())return;
   removerRodapesAntigosConferencia();
   if(!exigirPermissaoRelatoriosBDR("RELATORIOS_EXPORTAR","Você não tem permissão para imprimir/exportar relatórios.")) return;
   if(filtradosAtuais.length===0){alert("Nenhum patrimônio encontrado para imprimir.");return}
   atualizarCabecalhoDocumentoRelatorio();
-  const possuiAssinatura=aplicarConferenciaNaImpressao(conferenciaAtualRelatorio);
+  const possuiAssinatura=aplicarConferenciaNaImpressao(conferenciaAtualRelatorio,modoRelatorioHistorico);
   if(!possuiAssinatura){
     const continuar=await confirmarRelatorioAtlas("Este relatório ainda não possui conferência assinada. Deseja imprimir sem assinatura?", "Imprimir sem assinatura?");
     if(!continuar)return;
@@ -2735,7 +3011,9 @@ async function imprimirRelatorio(){
   const tituloAnterior=document.title;
   const obraArquivo=nomesObrasRelatorioAtual().replace(/[^a-zA-Z0-9À-ÿ]+/g,"_").replace(/^_+|_+$/g,"").slice(0,60);
   renderizarTodosItensParaImpressao();
-  document.title=`Relatorio_Atividades_Patrimoniais_${obraArquivo || "BDR"}`;
+  const termo=possuiAssinatura&&conferenciaAtualRelatorio?.patrimonios_json?.[0]?.termo_responsabilidade===true;
+  const codigo=String(conferenciaAtualRelatorio?.codigo_conferencia||"").replace(/[^a-zA-Z0-9_-]/g,"");
+  document.title=termo?`Termo_Responsabilidade_${codigo}_${obraArquivo||"BDR"}`:`Relatorio_Atividades_Patrimoniais_${obraArquivo || "BDR"}`;
   let restaurado=false;
   const restaurar=()=>{if(restaurado)return;restaurado=true;document.title=tituloAnterior;renderizarTabelaPaginaRelatorio();window.removeEventListener("afterprint",restaurar)};
   window.addEventListener("afterprint",restaurar);
@@ -2761,6 +3039,7 @@ function atualizarKPIsRelatorio(){
 }
 
 async function exportarCSV(){
+  if(!atlasRelConsultaPronta())return;
   if(!exigirPermissaoRelatoriosBDR("RELATORIOS_EXPORTAR", "Você não tem permissão para exportar Excel.")) return;
   if(!filtradosAtuais.length){ alert("Nenhum dado para exportar."); return; }
   if(typeof ExcelJS === "undefined"){
@@ -2771,13 +3050,8 @@ async function exportarCSV(){
   const usuario = JSON.parse(localStorage.getItem("usuario_logado") || localStorage.getItem("usuarioLogado") || "null");
   const responsavel = usuario?.nome || usuario?.usuario || "-";
   const emitidoEm = new Date().toLocaleString("pt-BR", {timeZone:"America/Cuiaba"});
-  const valorNumero = p => {
-    const bruto = p?.valor_bem ?? p?.valor_aquisicao ?? p?.valor;
-    if(bruto == null || String(bruto).trim() === "") return null;
-    const texto = String(bruto).trim().replace(/[^\d,.-]/g, "");
-    const numero = Number(texto.includes(",") ? texto.replace(/\./g, "").replace(",", ".") : texto);
-    return Number.isFinite(numero) ? numero : null;
-  };
+  const valorNumero = valorNumericoRelatorio;
+
   const nomeObra = p => {
     const obra = obras.find(o => String(o.id) === String(p.obra_id));
     return obra ? `${obra.codigo_obra || obra.codigo_sienge || "-"} - ${obra.nome || "-"}` : (p.localizacao || "-");
@@ -2823,6 +3097,7 @@ async function exportarCSV(){
   campo(5,1,"Período efetivo dos lançamentos:",periodoEfetivoLancamentos(),6);
   campo(5,7,"Relatório emitido por:",responsavel,12);
   campo(6,1,"Total de patrimônios:",filtradosAtuais.length,6);
+  if(!modoRelatorioHistorico) campo(6,7,"Valor patrimonial ativo:",atlasMovMoeda(window.AtlasPatrimonial.total(filtradosAtuais)),12);
   aba.getRow(4).height=27; aba.getRow(5).height=27; aba.getRow(6).height=23;
   aba.mergeCells("A7:L7");
   const descricao=aba.getCell("A7");
@@ -2845,7 +3120,7 @@ async function exportarCSV(){
   const porObra=new Map();
   filtradosAtuais.forEach((p,i)=>{
     const obra=nomeObra(p),valor=valorNumero(p);
-    const row=aba.addRow([i+1,codigoManualBDR(p)||"-",p.nome_bem||"-",p.tipo_item||"-",String(p.status||"-").replaceAll("_"," "),obra,p.marca||"-",p.modelo||"-",p.numero_serie||p.placa||"-",valor,formatarDataHoraCadastroPatrimonio(p),p.usuario_cadastro||p.cadastrado_por||"-"]);
+    const row=aba.addRow([i+1,codigoManualBDR(p)||"-",p.nome_bem||"-",p.tipo_item||"-",statusPatrimonioRelatorio(p).replaceAll("_"," "),obra,p.marca||"-",p.modelo||"-",p.numero_serie||p.placa||"-",valor,formatarDataHoraCadastroPatrimonio(p),p.usuario_cadastro||p.cadastrado_por||"-"]);
     row.height=Math.max(29, Math.ceil(String(p.nome_bem||"").length/36)*13+8,Math.ceil(obra.length/30)*13+8);
     row.eachCell({includeEmpty:true},c=>{
       c.font={name:"Arial",size:9,color:{argb:"FF"+corEscura}};
@@ -2862,7 +3137,7 @@ async function exportarCSV(){
   const ultima=9+filtradosAtuais.length;
   aba.autoFilter={from:"A9",to:`L${ultima}`};
   aba.mergeCells(ultima+1,1,ultima+1,9);
-  aba.getCell(ultima+1,1).value="VALOR TOTAL DOS PATRIMÔNIOS";
+  aba.getCell(ultima+1,1).value=(modoRelatorioHistorico || filtradosAtuais.some(p=>!window.AtlasPatrimonial.ativo(p))) ? "VALOR DOS REGISTROS SELECIONADOS (HISTÓRICO)" : "VALOR PATRIMONIAL ATIVO";
   aba.getCell(ultima+1,1).font={name:"Arial",size:10,bold:true,color:{argb:"FF"+corEscura}};
   aba.getCell(ultima+1,1).alignment={horizontal:"right",vertical:"middle"};
   aba.getCell(ultima+1,10).value={formula:`SUM(J10:J${ultima})`};
@@ -2884,7 +3159,7 @@ async function exportarCSV(){
   resumo.getRow(2).height=29;
   for(let c=1;c<=4;c++)resumo.getRow(3).getCell(c).border={bottom:{style:"medium",color:{argb:"FF"+corVermelha}}};
   resumo.getRow(4).values=["Obras conforme filtros do relatório"];
-  resumo.getRow(5).values=["Obra/Setor","Quantidade","Valor total (R$)","Itens sem valor"];
+  resumo.getRow(5).values=["Obra/Setor","Quantidade","Valor dos registros (R$)","Itens sem valor"];
   resumo.getRow(5).eachCell(c=>{c.font={name:"Arial",bold:true,color:{argb:"FF"+corEscura}};c.fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFE5E7EB"}};c.border=borda;});
   [...porObra.entries()].sort((a,b)=>b[1].valor-a[1].valor).forEach(([obra,t],i)=>{
     const row=resumo.addRow([obra,t.quantidade,t.valor,t.semValor]);
@@ -2897,13 +3172,14 @@ async function exportarCSV(){
   totalRow.eachCell(c=>{c.font={name:"Arial",bold:true,color:{argb:"FF"+corVermelha}};c.border=borda;});
   resumo.autoFilter={from:"A5",to:`D${totalRow.number-1}`};
   resumo.pageSetup={paperSize:9,orientation:"landscape",fitToPage:true,fitToWidth:1,fitToHeight:1};
+  if(!modoRelatorioHistorico)atlasResumoExcel(livro,atlasResumoGerencialDados(filtradosAtuais,window.AtlasPatrimonial,atlasResumoNomeObra),{emitido:emitidoEm,responsavel,obras:nomesObrasRelatorioAtual(),periodo:periodoFiltroRelatorioTexto(),filtros:"Situações: "+(atlasStatusSelecionados().join(", ")||"Ativos não baixados")+" | Origem: "+(valor("filtroOrigem")||"Todas")+" | Tipo: "+(valor("filtroTipo")||"Todos")});
 
   try{
     const buffer=await livro.xlsx.writeBuffer();
     const blob=new Blob([buffer],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
     const url=URL.createObjectURL(blob);
     const link=document.createElement("a");
-    link.href=url;link.download="relatorio_patrimonios.xlsx";
+    link.href=url;link.download=modoRelatorioHistorico?"BDR_Relatorio_Historico.xlsx":atlasResumoNomeArquivo(filtradosAtuais.every(p=>window.AtlasPatrimonial.status(p)==="BAIXADO")?"Patrimonios_Baixados":"Relatorio_Patrimonial",filtradosAtuais.map(p=>p.obra_id))+".xlsx";
     document.body.appendChild(link);link.click();link.remove();
     setTimeout(()=>URL.revokeObjectURL(url),10000);
   }catch(erro){
@@ -3774,7 +4050,10 @@ function codigoSetorObraInicialSienge(p){
     Código setor/obra inicial deve ser o código da OBRA/SETOR,
     não o código da empresa.
   */
+  // O setor/obra inicial no CSV e o codigo operacional da obra.
+  // codigo_sienge e um identificador distinto e so entra como fallback.
   return primeiroCodigoNumerico(
+    obra?.codigo_obra,
     p.codigo_setor_obra,
     p.codigo_setor_obra_sienge,
     p.codigo_obra_sienge,
@@ -3879,11 +4158,14 @@ function prefixoSienge(p){
   return "BDR";
 }
 
-function exportarSiengeCSV(){
+async function exportarSiengeCSV(usarSelecaoSienge=false){
+  if(!atlasRelConsultaPronta())return;
+  try{await atlasRelAuxPromise;}catch(e){atlasRelAviso('Não foi possível carregar os dados do Sienge.');return;}
 
   if(!exigirPermissaoRelatoriosBDR("SIENGE_EXPORTAR", "Você não tem permissão para exportar Sienge.")) return;
 
-  if(filtradosAtuais.length === 0){
+  const listaExportacao=usarSelecaoSienge?filtrarPatrimoniosRelatorio(true):filtradosAtuais;
+  if(listaExportacao.length === 0){
     alert("Nenhum bem filtrado para exportar ao Sienge.");
     return;
   }
@@ -3914,7 +4196,7 @@ function exportarSiengeCSV(){
     "Placa"
   ]);
 
-  filtradosAtuais.forEach(p => {
+  listaExportacao.forEach(p => {
     const obra = obraDoPatrimonio(p);
 
     const prefixo = "BDR";
@@ -4073,7 +4355,9 @@ document.addEventListener("click", function(e){
   }
 });
 
-function abrirModalSienge(){
+async function abrirModalSienge(){
+  if(!atlasRelConsultaPronta())return;
+  try{await atlasRelAuxPromise;}catch(e){atlasRelAviso('Não foi possível carregar os dados do Sienge.');return;}
   if(!exigirPermissaoRelatoriosBDR("SIENGE_EXPORTAR", "Você não tem permissão para acessar Códigos Sienge.")) return;
   document.getElementById("modalSiengeCodigos")?.classList.add("ativo");
   setTimeout(() => {
@@ -4235,4 +4519,4 @@ function limparFormularioSiengeBDR(){
   }
 }
 
-carregarDados();
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>setTimeout(carregarDados,0),{once:true});else carregarDados();

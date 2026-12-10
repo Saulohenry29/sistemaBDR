@@ -22,7 +22,7 @@
       './JS/atlasWorkflow.js',
       './JS/AtlasLogistica.js',
       './JS/AtlasFiscal.js',
-      './JS/AtlasRomaneio.js?v=20261113-romaneio-cadastro-03'
+      './JS/AtlasRomaneio.js?v=20261204-documentos-rp'
     ],
     scanner:[
       'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js',
@@ -30,8 +30,8 @@
       './JS/atlasWorkflow.js',
       './JS/AtlasLogistica.js',
       './JS/AtlasFiscal.js',
-      './JS/AtlasRomaneio.js?v=20261113-romaneio-cadastro-03',
-      './JS/AtlasSeparacaoQR.js'
+      './JS/AtlasRomaneio.js?v=20261204-documentos-rp',
+      './JS/AtlasSeparacaoQR.js?v=20261130-audio-opcional'
     ],
     visual:[
       './JS/bdrUppercase.js',
@@ -210,10 +210,24 @@
 
   async function iniciar(){
     try{
-      if(typeof global.verificarLogin==='function') global.verificarLogin();
+      if(typeof global.verificarLogin==='function' && !global.verificarLogin())return;
 
-      await carregarScript('./JS/expedicao/expedicaoImagens.js');
-      await carregarScript('./JS/expedicao/expedicaoCore.js?v=20261112-romaneio-botao-estavel-01');
+      const direto=new URLSearchParams(location.search),rpId=Number(direto.get('remessa'));
+      let u={};try{u=JSON.parse(localStorage.getItem('usuario_logado')||'{}')||{};}catch(_){}
+      const perms=String(u.permissoes||'').split(/[,;|]/).map(v=>v.trim().toUpperCase());
+      if(direto.get('acao')==='romaneio-rp'&&Number.isSafeInteger(rpId)&&rpId>0&&Number(u.id)!==1&&!perms.includes('EXPEDICAO_VER')){
+        global.__atlasSomenteRomaneioRP=true;
+        const layout=document.querySelector('.app-layout');if(layout)layout.hidden=true;
+        await modulo('fiscal');esconderLoading();
+        await global.AtlasRomaneio.abrirRemessa(rpId);
+        return;
+      }
+      // Dependências independentes: download em paralelo, core depois das duas.
+      await Promise.all([
+        carregarScript('./JS/expedicao/expedicaoImagens.js'),
+        carregarScript('./JS/componentes/atlasGaleria.js?v=20261130-galeria')
+      ]);
+      await carregarScript('./JS/expedicao/expedicaoCore.js?v=20261209-central-integrada');
 
       instalarAbaLazy();
       instalarAcoesLazy();

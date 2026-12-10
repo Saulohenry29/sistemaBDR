@@ -7,6 +7,28 @@
    Catálogo compacto + carrinho + aprovação + reserva + retirada
 ========================================================= */
 var itensCatalogo = window.itensCatalogo || [];
+let atlasCatalogoOnline = false;
+let atlasCatalogoPronto = false;
+let atlasCatalogoTotais = null;
+let atlasCatalogoFiltros = null;
+let atlasCatalogoCarregando = false;
+let atlasCatalogoVersao = 0;
+let atlasCargaGeral = null,atlasCargaRevisao=0;
+let atlasExpPrimeiraCarga=true,atlasExpMotorCatalogo=null;
+function atlasExpMotorCentral(){
+  try{
+    if(window.parent!==window && window.parent.location.origin===location.origin &&
+       new URLSearchParams(location.search).get("atlas")==="1" && localStorage.getItem("bdr_login_cache_em"))
+      return window.parent.AtlasDataEngine || null;
+  }catch(_){}
+  return null;
+}
+let atlasSnapshotOffline = null;
+let atlasSnapshotTimer = null;
+let atlasSnapshotGerando = false;
+function atlasUsuarioCacheExp(){const id=String(usuarioAtual()?.id||'');return /^[1-9]\d*$/.test(id)?id:'';}
+function atlasCacheExpChave(){const id=atlasUsuarioCacheExp();return id?BDR_EXP_CACHE_KEY+':'+id:null;}
+
 var carrinho = window.carrinho || [];
 window.carrinho = carrinho;
 var pedidos = window.pedidos || [];
@@ -56,19 +78,43 @@ function bdrExpErroInternet(err){
 const BDR_EXP_CACHE_KEY = "bdr_expedicao_cache_v1";
 const BDR_EXP_STATUS_KEY = "bdr_expedicao_status_offline_v1";
 
-function salvarCacheExpedicao(){
+// O catálogo online é somente uma página: nunca sobrescreve a base offline com 30 itens.
+// A cópia completa é independente, privada por usuário e atualizada no máximo a cada 24h.
+function salvarCacheExpedicao(snapshot=null){
   try{
-    localStorage.setItem(BDR_EXP_CACHE_KEY, JSON.stringify({
-      itensCatalogo, pedidos, obras, salvo_em:new Date().toISOString()
-    }));
+    const chave=atlasCacheExpChave(),uid=atlasUsuarioCacheExp();if(!chave)return;
+    const antigo=snapshot||atlasSnapshotOffline||carregarCacheExpedicao();
+    if(!antigo||String(antigo.usuario_id)!==uid||!Array.isArray(antigo.itensCatalogo))return;
+    localStorage.setItem(chave, JSON.stringify({...antigo,pedidos,obras}));
   }catch(e){}
 }
-
 function carregarCacheExpedicao(){
   try{
-    const raw = localStorage.getItem(BDR_EXP_CACHE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  }catch(e){ return null; }
+    const chave=atlasCacheExpChave();if(!chave)return null;
+    const c=JSON.parse(localStorage.getItem(chave)||'null');
+    return c?.completo===true && String(c.usuario_id)===atlasUsuarioCacheExp() && Array.isArray(c.itensCatalogo)?c:null;
+  }catch(e){return null;}
+}
+function atlasAgendarSnapshotOffline(){
+  clearTimeout(atlasSnapshotTimer);
+  const uid=atlasUsuarioCacheExp();if(!uid||!atlasCatalogoOnline||atlasSnapshotGerando)return;
+  const c=carregarCacheExpedicao();
+  if(c&&Date.now()-Date.parse(c.salvo_em)<86400000)return;
+  // Carga offline isolada, depois da tela e dos pedidos. Nunca bloqueia o catálogo.
+  atlasSnapshotTimer=setTimeout(async()=>{
+    if(!atlasCatalogoOnline||navigator.onLine===false||atlasUsuarioCacheExp()!==uid||atlasSnapshotGerando)return;
+    atlasSnapshotGerando=true;
+    try{
+      const sessao=await window.AtlasSessao?.validar({exigirAuth:true});
+      if(sessao!=="valida"||atlasUsuarioCacheExp()!==uid)return;
+      const lista=await carregarCatalogo();
+      if(atlasCatalogoOnline&&atlasUsuarioCacheExp()===uid){
+        atlasSnapshotOffline={usuario_id:uid,completo:true,itensCatalogo:lista,salvo_em:new Date().toISOString()};
+        salvarCacheExpedicao(atlasSnapshotOffline);
+      }
+    }catch(e){console.warn('Atlas: cópia offline não atualizada.',e?.message||e);}
+    finally{atlasSnapshotGerando=false;}
+  },15000);
 }
 
 function statusExpOffline(){
@@ -211,15 +257,32 @@ function carregarTopo(){ const u=usuarioAtual(); document.getElementById("usuari
 function abrirAba(nome, btn){ document.querySelectorAll(".tab").forEach(t=>t.classList.remove("active")); document.getElementById("tab-"+nome)?.classList.add("active"); document.querySelectorAll(".tab-btn").forEach(b=>b.classList.remove("active")); btn?.classList.add("active"); renderizarPedidos(); }
 function filtrarStatus(st, btn){ filtroAtual = st; document.querySelectorAll(".chip-exp").forEach(b=>b.classList.remove("active")); btn?.classList.add("active"); renderizarCatalogo(); }
 
-async function carregarTudo(){
+function carregarTudo(tentativaAuth=false){
+  if(atlasCargaGeral)return atlasCargaGeral;
+  atlasCargaRevisao++;
+  atlasCargaGeral=atlasCarregarTudoInterno(tentativaAuth).finally(()=>{atlasCargaGeral=null;});
+  return atlasCargaGeral;
+}
+async function atlasCarregarTudoInterno(tentativaAuth=false){
+  if(window.AtlasSessao && !window.AtlasSessao.conferirTempo())return;
   if(!db()){ alert("Supabase não carregado."); return; }
 
   carregarTopo();
   carregarCarrinhoExpedicaoSalvo();
+  clearTimeout(atlasSnapshotTimer);
+  atlasSnapshotOffline=null;
+  atlasCatalogoPronto=false;
+  atlasCatalogoTotais=null;atlasCatalogoFiltros=null;
+  atlasCatalogoVersao++;
+  atlasCatalogoCarregando=true;
+  const gridInicial=document.getElementById('catalogoGrid');
+  if(gridInicial){gridInicial.inert=true;gridInicial.setAttribute('aria-busy','true');}
 
   const onlineReal = await bdrExpOnlineReal();
 
   if(!onlineReal){
+    atlasCatalogoOnline = false;
+    atlasCatalogoTotais=null;atlasCatalogoFiltros=null;atlasCatalogoPronto=true;atlasCatalogoCarregando=false;
     carregarContextoOperacionalExpedicaoCache();
     const cache = carregarCacheExpedicao();
     if(cache){
@@ -230,51 +293,135 @@ async function carregarTudo(){
       window.pedidos = pedidos;
       window.obras = obras;
       renderizarTudo();
-      console.log("📦 Expedição carregada do cache local.");
       return;
     }
 
-    alert("Sem internet e sem cache da expedição. Abra uma vez com internet.");
+    atlasCatalogoPronto=false;itensCatalogo=[];window.itensCatalogo=itensCatalogo;
+    if(gridInicial){gridInicial.replaceChildren();gridInicial.inert=false;gridInicial.removeAttribute('aria-busy');}
+    alert("Sem internet e sem cópia offline completa da expedição. Abra com internet e mantenha o módulo aberto para preparar a cópia.");
     return;
   }
 
   try{
-    await carregarContextoOperacionalExpedicao();
-    // Os nomes das obras da Expedição seguem o escopo autorizado no servidor.
-    // Não altera o escopo de atuação do Patrimônio nem a consulta dos itens.
-    const ob = await db().rpc("atlas_obras_destino_expedicao");
+    // A primeira carga na shell confirma o perfil em paralelo à sessão
+    // existente. Nenhuma preparação substitui essas verificações.
+    const motor=atlasExpPrimeiraCarga&&!tentativaAuth&&usuarioAtual()?.auth_user_id?atlasExpMotorCentral():null;
+    const [sessao]=await Promise.all([
+      window.AtlasSessao?.validar({exigirAuth:true,renovar:tentativaAuth}),
+      motor?.confirmarPerfil ? motor.confirmarPerfil() : Promise.resolve(null)
+    ]);
+    if(sessao==="encerrada"){itensCatalogo=[];window.itensCatalogo=itensCatalogo;if(gridInicial){gridInicial.replaceChildren();gridInicial.inert=false;gridInicial.removeAttribute("aria-busy");}return;}
+    if(sessao==="legado")throw new Error("Esta conta precisa concluir a ativação do acesso seguro para consultar a Expedição.");
+    if(sessao!=="valida")throw new Error("Não foi possível confirmar a sessão segura da Expedição. Tente novamente.");
+    // Mesmo quando o usuário demora a abrir a Expedição, aproveitar o tempo
+    // das consultas de contexto/imagens para adiantar a página padrão.
+    if(motor?.prepararExpedicao && [...new URLSearchParams(location.search).keys()].every(k=>k==="atlas") &&
+       !valor("buscaCatalogo") && filtroAtual==="TODOS"){
+      void motor.prepararExpedicao({especulativa:false}).catch(()=>{});
+    }
+    // Contexto e nomes de obras são independentes, mas ambos precisam estar
+    // validados antes de liberar o catálogo e suas ações.
+    const [, ob] = await Promise.all([
+      carregarContextoOperacionalExpedicao(),
+      (async()=>{
+        const dados=await motor?.consultarDestinos?.();
+        return dados!==null && dados!==undefined
+          ? {data:dados,error:null} : db().rpc("atlas_obras_destino_expedicao");
+      })(),
+      window.AtlasExpedicaoImagens?.carregar()
+    ]);
     if(ob.error) throw ob.error;
     obras = ob.data || [];
-    await Promise.all([carregarCatalogo(), carregarPedidos(), atlasCarregarRemessasPatrimoniais()]);
-    salvarCacheExpedicao();
-    window.itensCatalogo = itensCatalogo;
-    window.pedidos = pedidos;
     window.obras = obras;
-    renderizarTudo();
+
+    // Não depende do histórico de pedidos para apresentar o catálogo.
+    // carregarCatalogo ainda confere escopo e disponibilidade/reservas.
+    atlasCatalogoOnline=true;
+    atlasCatalogoPronto=true;
+    atlasExpMotorCatalogo=motor;
+    atlasExpPrimeiraCarga=false;
+    const tarefaCatalogo=renderizarCatalogo(true,true);
+    const tarefaPedidos = Promise.all([carregarPedidos(), atlasCarregarRemessasPatrimoniais()]).then(() => {
+      window.pedidos = pedidos;
+      atualizarKPIs();
+      renderizarPedidos();
+    });
+    // Aguarda ambas terminarem antes de persistir a base completa ou tratar
+    // falhas: não deixa tarefas antigas escreverem depois de iniciar retry.
+    const resultados = await Promise.allSettled([tarefaCatalogo, tarefaPedidos]);
+    const falha = resultados.find(r => r.status === "rejected");
+    if(falha) throw falha.reason;
+    atualizarKPIs();
+    renderizarCarrinho();
+    atlasExpUltimaAtualizacao=Date.now();
+    salvarCacheExpedicao();
+    atlasAgendarSnapshotOffline();
+    document.getElementById("atlasExpedicaoErroCarga")?.remove();
   }catch(e){
+    if(!tentativaAuth && (e?.code==="42501" || e?.code==="PGRST301" || /permission denied for function atlas_obras_destino_expedicao|jwt expired/i.test(e?.message||""))){
+      return atlasCarregarTudoInterno(true);
+    }
     if(bdrExpErroInternet(e)){
+      atlasCatalogoOnline = false;
+      atlasCatalogoTotais=null;atlasCatalogoFiltros=null;atlasCatalogoPronto=true;atlasCatalogoCarregando=false;
       const cache = carregarCacheExpedicao();
       if(cache){
         itensCatalogo = cache.itensCatalogo || [];
         pedidos = cache.pedidos || [];
         obras = cache.obras || [];
+        window.itensCatalogo=itensCatalogo;window.pedidos=pedidos;window.obras=obras;
         renderizarTudo();
         return;
       }
     }
+    atlasCatalogoPronto=false;atlasCatalogoCarregando=false;atlasCatalogoOnline=false;
+    if(gridInicial){gridInicial.replaceChildren();gridInicial.inert=false;gridInicial.removeAttribute('aria-busy');}
+    atlasExpedicaoExibirErroCarga(e);
     throw e;
   }
 }
 
+function atlasExpedicaoExibirErroCarga(e){
+  let aviso=document.getElementById("atlasExpedicaoErroCarga");
+  const kpi=document.getElementById("kpiTotal");
+  if(!aviso && kpi){
+    aviso=document.createElement("div");
+    aviso.id="atlasExpedicaoErroCarga";
+    aviso.setAttribute("role","status");
+    aviso.style.cssText="padding:10px 14px;margin:10px 0;color:#991b1b;background:#fef2f2;border-radius:8px;font-size:13px";
+    kpi.closest(".kpi")?.parentElement?.before(aviso);
+  }
+  if(aviso)aviso.textContent="Não foi possível atualizar a Expedição. "+(e?.message||"Tente novamente.");
+  for(const id of ["kpiTotal","kpiEstoque","kpiUso","kpiManutencao","kpiReservado","kpiPedidos"]){
+    const el=document.getElementById(id);if(el)el.textContent="—";
+  }
+}
 
 /* Remessas diretas do Patrimônio: consulta independente dos pedidos comuns.
    O recebimento de RP em trânsito é tratado separadamente dos pedidos PED,
    com a mesma RPC transacional utilizada no módulo Patrimônio. */
 let atlasRemessasPatrimoniais = [];
+let atlasFiscalRemessasIds = new Set();
+let atlasRPReceberIds = new Set();
+async function atlasAtualizarRecebimentosRP(){
+  atlasRPReceberIds=new Set();
+  const {data,error}=await db().rpc('atlas_rp_recebimentos_autorizados');
+  if(error)throw error;
+  if(!Array.isArray(data))throw new Error('Autorização de recebimento indisponível.');
+  atlasRPReceberIds=new Set(data.map(Number));
+}
 let atlasRemessasErro = "";
 
-async function atlasCarregarRemessasPatrimoniais(){
+let atlasRPFilaCarga=null;
+function atlasCarregarRemessasPatrimoniais(){
+  if(atlasRPFilaCarga)return atlasRPFilaCarga;
+  atlasRPFilaCarga=atlasCarregarRemessasPatrimoniaisInterno().finally(()=>{atlasRPFilaCarga=null;});
+  return atlasRPFilaCarga;
+}
+async function atlasCarregarRemessasPatrimoniaisInterno(){
   atlasRemessasPatrimoniais = [];
+  atlasFiscalRemessasIds = new Set();
+  atlasRPReceberIds = new Set();
   atlasRemessasErro = "";
   try{
     const resultado = await db().from("atlas_patrimonio_remessas")
@@ -283,6 +430,25 @@ async function atlasCarregarRemessasPatrimoniais(){
       .limit(200);
     if(resultado.error) throw resultado.error;
     atlasRemessasPatrimoniais = resultado.data || [];
+    try{
+      await atlasAtualizarRecebimentosRP();
+      // A fila de recebimento não depende das 200 remessas mais recentes.
+      const mapa=new Map(atlasRemessasPatrimoniais.map(r=>[Number(r.id),r]));
+      const faltantes=[...atlasRPReceberIds].filter(id=>!mapa.has(id));
+      for(let i=0;i<faltantes.length;i+=100){
+        const res=await db().from("atlas_patrimonio_remessas").select("*").in("id",faltantes.slice(i,i+100));
+        if(res.error)throw res.error;
+        (res.data||[]).forEach(r=>mapa.set(Number(r.id),r));
+      }
+      atlasRemessasPatrimoniais=[...mapa.values()];
+    }catch(e){atlasRemessasErro=String(e.message||e);console.warn('Atlas: recebimentos autorizados indisponíveis',e.message||e);}
+    const fiscal=await db().rpc('atlas_rp_fiscal_pendentes');
+    if(!fiscal.error&&Array.isArray(fiscal.data)){
+      atlasFiscalRemessasIds=new Set(fiscal.data.map(r=>Number(r.id)));
+      const mapa=new Map(atlasRemessasPatrimoniais.map(r=>[Number(r.id),r]));
+      fiscal.data.forEach(r=>mapa.set(Number(r.id),{...mapa.get(Number(r.id)),...r}));
+      atlasRemessasPatrimoniais=[...mapa.values()];
+    }else if(fiscal.error)console.warn('Atlas: fila fiscal indisponível',fiscal.error.message);
   }catch(erro){
     atlasRemessasErro = String(erro?.message || erro);
     console.error("Atlas Expedição — consulta de remessas patrimoniais:", erro);
@@ -342,7 +508,7 @@ async function aplicarReservasNoCatalogoAtlas(lista){
         .order("id", { ascending:true })
         .range(inicioReservas, fimReservas);
 
-      if(rReservas.error) break;
+      if(rReservas.error) throw rReservas.error;
 
       const lote = Array.isArray(rReservas.data) ? rReservas.data : [];
       reservas.push(...lote.filter(r =>
@@ -363,7 +529,8 @@ async function aplicarReservasNoCatalogoAtlas(lista){
         .select("id,codigo,status,obra_nome,obra_destino_id,obra_origem_id,solicitante")
         .in("id", pedidoIds);
 
-      if(!rp.error && Array.isArray(rp.data)){
+      if(rp.error) throw rp.error;
+      if(Array.isArray(rp.data)){
         rp.data.forEach(p => pedidosMap[String(p.id)] = p);
       }
     }
@@ -371,8 +538,11 @@ async function aplicarReservasNoCatalogoAtlas(lista){
     const reservaPorPat = {};
     const reservadoPorProd = {};
 
+    // Uma reserva antiga não pode bloquear um item de pedido já encerrado.
+    function pedidoEncerrado(s){return ["RECEBIDO","RECEBIDO_PARCIAL","RECEBIDO_COM_DIVERGENCIA","RECEBIDA","RECEBIDA_DIVERGENCIA","ENTREGUE","RECUSADO","RECUSADA","CANCELADO","CANCELADA","NEGADO","NEGADA"].includes(String(s||"").trim().toUpperCase());}
     reservas.forEach(r => {
       const pedido = pedidosMap[String(r.pedido_id)] || {};
+      if(pedidoEncerrado(pedido.status)) return;
       const info = {
         ...r,
         pedido_codigo: pedido.codigo || ("PED-" + r.pedido_id),
@@ -445,23 +615,20 @@ async function aplicarReservasNoCatalogoAtlas(lista){
 
   }catch(e){
     console.warn("Atlas Expedição: falha ao aplicar reservas no catálogo:", e?.message || e);
-    return lista;
+    throw e;
   }
 }
 
-async function atlasBuscarCatalogoCompleto(tabela, statuses){
+async function atlasBuscarCatalogoSequencial(tabela, statuses, obrasEscopo=null){
   const pagina = 1000;
   const todos = [];
   let inicio = 0;
 
   while(true){
     const fim = inicio + pagina - 1;
-    const r = await db()
-      .from(tabela)
-      .select("*")
-      .in("status", statuses)
-      .order("id", {ascending:false})
-      .range(inicio, fim);
+    let consulta=db().from(tabela).select("*").in("status",statuses);
+    if(obrasEscopo!==null)consulta=consulta.in("obra_id",obrasEscopo);
+    const r=await consulta.order("id",{ascending:false}).range(inicio,fim);
 
     if(r.error) return {data: todos, error: r.error};
 
@@ -475,13 +642,68 @@ async function atlasBuscarCatalogoCompleto(tabela, statuses){
   return {data: todos, error: null};
 }
 
+// Mesmo conjunto e ordem da consulta antiga; páginas independentes em lotes
+// limitados, sem alterar o contrato da base completa usado pelos filtros.
+async function atlasBuscarCatalogoCompleto(tabela, statuses, obrasEscopo=null){
+  if(Array.isArray(obrasEscopo)&&!obrasEscopo.length)return {data:[],error:null};
+  const pagina = 1000;
+  const consultar=(inicio,contar=false)=>{
+    let consulta=db().from(tabela).select("*",contar?{count:"exact"}:{}).in("status",statuses);
+    if(obrasEscopo!==null)consulta=consulta.in("obra_id",obrasEscopo);
+    return consulta.order("id",{ascending:false}).range(inicio,inicio+pagina-1);
+  };
+  const primeiro = await consultar(0, true);
+  if(primeiro.error) return {data:[], error:primeiro.error};
+  const todos = [...(primeiro.data || [])];
+  const total = primeiro.count;
+  if(!Number.isSafeInteger(total) || total < todos.length || todos.length !== Math.min(total, pagina)){
+    return atlasBuscarCatalogoSequencial(tabela, statuses, obrasEscopo);
+  }
+  // Limita a concorrência por tabela; estoque e patrimônio também rodam
+  // juntos. Se houver alteração detectável durante a leitura, refaz a carga.
+  for(let inicio=pagina; inicio<total; inicio+=pagina*3){
+    const offsets=[];
+    for(let n=inicio; n<Math.min(total,inicio+pagina*3); n+=pagina) offsets.push(n);
+    const lotes=await Promise.all(offsets.map(n=>consultar(n)));
+    for(let i=0;i<lotes.length;i++){
+      const r=lotes[i];
+      if(r.error) return {data:[],error:r.error};
+      const lote=r.data||[];
+      if(lote.length!==Math.min(pagina,total-offsets[i])) return atlasBuscarCatalogoSequencial(tabela,statuses);
+      todos.push(...lote);
+    }
+  }
+  if(todos.length!==total || new Set(todos.map(r=>String(r.id))).size!==todos.length){
+    return atlasBuscarCatalogoSequencial(tabela,statuses);
+  }
+  return {data:todos,error:null};
+}
+
 async function carregarCatalogo(){
   const u = usuarioAtual();
   let lista = [];
 
-  // Supabase/PostgREST entrega no máximo 1000 linhas por requisição.
-  // Busca paginada para a Expedição enxergar todo o patrimônio disponível.
-  const pat = await atlasBuscarCatalogoCompleto("patrimonio", ["ESTOQUE","NO ESTOQUE","DISPONIVEL","EM_USO","MANUTENCAO","RESERVADO"]);
+  // Cópia offline: consulta só as obras autorizadas, sem baixar dados alheios.
+  const [vinculos,cadastro]=await Promise.all([
+    db().from("usuario_obras").select("obra_id").eq("usuario_id",u.id),
+    db().from("usuarios_sistema").select("id,permissoes,owner_sistema,ativo").eq("id",u.id).maybeSingle()
+  ]);
+  if(vinculos.error)throw vinculos.error;
+  if(cadastro.error)throw cadastro.error;
+  if(!cadastro.data||cadastro.data.ativo!==true)throw new Error('Escopo offline indisponível.');
+  const owner=Number(cadastro.data.id)===1&&cadastro.data.owner_sistema===true;
+  const tokens=String(cadastro.data.permissoes||'').toUpperCase().split(/[;,|]/).map(v=>v.trim());
+  if(!owner&&!tokens.includes('EXPEDICAO_VER'))throw new Error('Sem permissão de consulta da Expedição.');
+  const ids=new Set((vinculos.data||[]).map(v=>String(v.obra_id)).filter(Boolean));
+  tokens.forEach(token=>{const match=/^EXPEDICAO_OBRA_([1-9]\d*)$/.exec(token);if(match)ids.add(match[1]);});
+  const obrasEscopo=owner?null:[...ids];
+  const [pat,est]=await Promise.all([
+    atlasBuscarCatalogoCompleto("patrimonio",["ESTOQUE","NO ESTOQUE","DISPONIVEL","EM_USO","MANUTENCAO","RESERVADO"],obrasEscopo),
+    atlasBuscarCatalogoCompleto("estoque_produtos",["DISPONIVEL","ESTOQUE","NO ESTOQUE","EM_USO","MANUTENCAO","RESERVADO"],obrasEscopo)
+  ]);
+  // Uma consulta com erro não deve aparecer como uma base vazia ou parcial.
+  if(pat.error) throw pat.error;
+  if(est.error) throw est.error;
   if(!pat.error){
     lista.push(...(pat.data || []).map(p=>({
       origem_tabela:"patrimonio", id:p.id, codigo:p.codigo_qr, nome:p.nome_bem || "Patrimônio", descricao:p.nome_bem || "Patrimônio", tipo:"PATRIMONIO",
@@ -491,7 +713,6 @@ async function carregarCatalogo(){
     })));
   }
 
-  const est = await atlasBuscarCatalogoCompleto("estoque_produtos", ["DISPONIVEL","ESTOQUE","NO ESTOQUE","EM_USO","MANUTENCAO","RESERVADO"]);
   if(!est.error){
     lista.push(...(est.data || []).map(p=>({
       origem_tabela:"estoque_produtos", id:p.id, codigo:p.codigo, nome:p.descricao || p.produto || "Produto", descricao:p.descricao || p.produto || "Produto", tipo:p.tipo_controle || "CONSUMO",
@@ -501,48 +722,36 @@ async function carregarCatalogo(){
     })));
   }
 
-  // A consulta do catálogo respeita as obras de atuação e as obras de Expedição
-  // autorizadas no cadastro. Nome/localização nunca concede acesso a outra obra.
-  if(Number(u?.id) !== 1){
-    const [vinculos, cadastro] = await Promise.all([
-      db().from("usuario_obras").select("obra_id").eq("usuario_id",u.id),
-      db().from("usuarios_sistema").select("permissoes").eq("id",u.id).maybeSingle()
-    ]);
-    if(vinculos.error) throw vinculos.error;
-    if(cadastro.error) throw cadastro.error;
-    if(!cadastro.data) throw new Error("Escopo da Expedição indisponível para este usuário.");
-
-    const ids = new Set((vinculos.data || []).map(v => String(v.obra_id)).filter(Boolean));
-    const tokens = String(cadastro.data.permissoes || "")
-      .toUpperCase().split(/[;,|]/).map(v => v.trim());
-    tokens.forEach(token => {
-      const match = /^EXPEDICAO_OBRA_([1-9]\d*)$/.exec(token);
-      if(match) ids.add(match[1]);
-    });
-    lista = lista.filter(item => ids.has(String(item.obra_id || "")));
-  }
+  if(!owner)lista=lista.filter(item=>ids.has(String(item.obra_id||'')));
 
   // Atlas 2.8.1: antes de renderizar, recalcula disponibilidade real.
   lista = await aplicarReservasNoCatalogoAtlas(lista);
 
   // Imagem de referência: uma foto compartilhada por marca + modelo.
   if(window.AtlasExpedicaoImagens){
-    await window.AtlasExpedicaoImagens.carregar();
     lista = window.AtlasExpedicaoImagens.aplicar(lista);
   }
 
-  itensCatalogo = lista.filter(i => !["BAIXADO","QUEBRADO"].includes(normalStatus(i.status)));
-  window.itensCatalogo = itensCatalogo;
-  atualizarKPIs();
+  return lista.filter(i => !["BAIXADO","QUEBRADO"].includes(normalStatus(i.status)));
 }
 
-async function carregarPedidos(){
-  const r = await db().from("pedidos_retirada").select("*").order("id",{ascending:false}).limit(300);
-  if(r.error){ console.warn("Erro pedidos:", r.error.message); pedidos=[]; return; }
-  pedidos = r.data || [];
-  const ids = pedidos.map(p=>p.id);
+async function carregarPedidos({silenciosa=false,valida=()=>true,alterados=null}={}){
+  // Realtime fornece somente IDs; os dados e permissões continuam vindo
+  // das mesmas consultas autorizadas, nunca do payload de eventos.
+  const parcial=Array.isArray(alterados)&&alterados.length>0&&alterados.length<=10;
+  let q=db().from("pedidos_retirada").select("*").order("id",{ascending:false});
+  const r=await (parcial?q.in("id",alterados):q.limit(300));
+  if(r.error){ if(silenciosa)throw r.error; console.warn("Erro pedidos:", r.error.message); pedidos=[]; return; }
+  let novos = r.data || [];
+  // Exclusão, mudança de visibilidade ou ausência: recompõe a lista autorizada.
+  if(parcial&&novos.length!==alterados.length){
+    if(!valida())return;
+    return carregarPedidos({silenciosa,valida});
+  }
+  const ids = novos.map(p=>p.id);
   if(ids.length){
     const it = await db().from("itens_retirada").select("*").in("pedido_id", ids);
+    if(it.error&&silenciosa)throw it.error;
     const itens = it.data || [];
     const itensPorPedido = new Map();
     for(const item of itens){
@@ -550,13 +759,13 @@ async function carregarPedidos(){
       if(!itensPorPedido.has(chave)) itensPorPedido.set(chave,[]);
       itensPorPedido.get(chave).push(item);
     }
-    pedidos = pedidos.map(p=>({...p, itens_retirada: itensPorPedido.get(String(p.id)) || []}));
+    novos = novos.map(p=>({...p, itens_retirada: itensPorPedido.get(String(p.id)) || []}));
   }
 
   // Para remessas em trânsito, o papel ORIGEM/DESTINO e a etapa visual
   // vêm da função oficial do banco, não são inferidos por obras_liberadas.
   const usuarioId = Number(usuarioAtual()?.id || usuarioAtual()?.usuario_id || 0);
-  const emTransito = pedidos.filter(p => String(p.status || "").toUpperCase().replaceAll(" ", "_") === "EM_TRANSITO");
+  const emTransito = novos.filter(p => String(p.status || "").toUpperCase().replaceAll(" ", "_") === "EM_TRANSITO");
   if(usuarioId && emTransito.length){
     const contextos = await Promise.all(emTransito.map(async p => {
       const { data, error } = await db().rpc("atlas_contexto_expedicao", {
@@ -567,26 +776,27 @@ async function carregarPedidos(){
       return [Number(p.id), Array.isArray(data) ? (data[0] || null) : data];
     }));
     const porPedido = new Map(contextos);
-    pedidos = pedidos.map(p => ({...p, _atlas_contexto: porPedido.get(Number(p.id)) || null}));
+    novos = novos.map(p => ({...p, _atlas_contexto: porPedido.get(Number(p.id)) || null}));
+  }
+  if(valida()){
+    if(parcial){
+      const mapa=new Map(pedidos.map(p=>[String(p.id),p]));
+      novos.forEach(p=>mapa.set(String(p.id),p));
+      novos=[...mapa.values()].sort((a,b)=>Number(b.id)-Number(a.id)).slice(0,300);
+    }
+    pedidos=novos;window.pedidos=pedidos;
   }
 }
 
 function atualizarKPIs(){
-  const c = s => itensCatalogo.filter(i=>normalStatus(i.status)===s).length;
-  document.getElementById("kpiTotal").innerText = itensCatalogo.length;
-  document.getElementById("kpiEstoque").innerText = c("ESTOQUE");
-  document.getElementById("kpiUso").innerText = c("EM_USO");
-  document.getElementById("kpiManutencao").innerText = c("MANUTENCAO");
-  document.getElementById("kpiReservado").innerText = c("RESERVADO");
-  document.getElementById("kpiPedidos").innerText = pedidos.length;
-  document.getElementById("chipTodos").innerText = itensCatalogo.length;
-  document.getElementById("chipEstoque").innerText = c("ESTOQUE");
-  document.getElementById("chipUso").innerText = c("EM_USO");
-  document.getElementById("chipManutencao").innerText = c("MANUTENCAO");
-  document.getElementById("chipReservado").innerText = c("RESERVADO");
+  const c=s=>atlasCatalogoOnline?(atlasCatalogoTotais?.[s]??'—'):itensCatalogo.filter(i=>normalStatus(i.status)===s).length;
+  const total=atlasCatalogoOnline?(atlasCatalogoTotais?.total??'—'):itensCatalogo.length;
+  const valores={kpiTotal:total,kpiEstoque:c('ESTOQUE'),kpiUso:c('EM_USO'),kpiManutencao:c('MANUTENCAO'),kpiReservado:c('RESERVADO'),kpiPedidos:pedidos.length,
+    chipTodos:total,chipEstoque:c('ESTOQUE'),chipUso:c('EM_USO'),chipManutencao:c('MANUTENCAO'),chipReservado:c('RESERVADO')};
+  Object.entries(valores).forEach(([id,v])=>{const el=document.getElementById(id);if(el)el.innerText=v;});
 }
 
-function renderizarTudo(){ atualizarKPIs(); renderizarCatalogo(); renderizarCarrinho(); renderizarPedidos(); }
+function renderizarTudo(){ atualizarKPIs(); renderizarCatalogo(true); renderizarCarrinho(); renderizarPedidos(); }
 function renderizarCatalogo(){
   const grid = document.getElementById("catalogoGrid");
   const busca = valor("buscaCatalogo").toLowerCase();
@@ -760,10 +970,12 @@ function atlasToast(msg){
 
     // Dentro da shell, a mensagem pertence ao topo global do Atlas.
     if(typeof window.bdrAvisoAtlas === "function"){
-      const tipo = /^[✅✔]/.test(texto) ? "success"
-        : /^[⚠🔒]/.test(texto) ? "warning"
+      const tipo = /^[✅✔✓]/u.test(texto) ? "success"
+        : /^[⚠🔒]/u.test(texto) ? "warning"
         : "info";
-      return window.bdrAvisoAtlas(texto, "Atlas Expedição", tipo, 4200);
+      // O aviso global já desenha o ícone correspondente ao tipo.
+      const mensagem = texto.replace(/^(?:[✅✔✓⚠🔒ℹ]\uFE0F?\s*)+/u, "").trim();
+      return window.bdrAvisoAtlas(mensagem || texto, "Atlas Expedição", tipo, 4200);
     }
 
     garantirCssCarrinhoAtlas();
@@ -1030,7 +1242,10 @@ function cardItem(i){
   </div>`;
 }
 
-function buscarItem(origem,id){ return itensCatalogo.find(i=>i.origem_tabela===origem && Number(i.id)===Number(id)); }
+function buscarItem(origem,id){
+  if(!atlasCatalogoPronto||atlasCatalogoCarregando)return undefined;
+  return itensCatalogo.find(i=>i.origem_tabela===origem && Number(i.id)===Number(id));
+}
 function acaoItem(origem,id){
   const item = buscarItem(origem,id);
   if(!item) return;
@@ -1787,6 +2002,7 @@ function abrirDetalhe(origem,id){
     </div>`;
 
   document.getElementById("modalDetalhe").classList.add("ativo");
+  window.AtlasGaleria?.montarExpedicao(document.querySelector("#modalConteudo .modal-img"),i,fotoItem(i));
 }
 function fecharModalDetalhe(){ document.getElementById("modalDetalhe").classList.remove("ativo"); }
 
@@ -1808,27 +2024,129 @@ window.BDRExpedicao = {
    - debounce evita várias cargas durante a mesma transação
 ========================================================= */
 let atlasExpedicaoRealtimeTimer = null;
+let atlasExpUltimaAtualizacao=0,atlasExpAtualizacaoPendente=false,atlasExpAtualizacaoEmCurso=false;
+let atlasExpPedidosAlterados=new Set(),atlasExpReconciliarPedidos=false;
 
 function atlasExpedicaoModuloAtivo(){
   try{
-    const paramsHash = new URLSearchParams(String(window.location.hash || "").replace(/^#/, ""));
-    const paramsSearch = new URLSearchParams(window.location.search || "");
-    const modulo = paramsHash.get("m") || paramsSearch.get("m");
-    return modulo === "expedicao" && !!document.querySelector("#tab-catalogo, #tab-solicitacoes, #tab-transito, #tab-receber, #tab-historico");
-  }catch(_){
-    return false;
+    if(!document.querySelector("#tab-catalogo, #tab-solicitacoes, #tab-transito, #tab-receber, #tab-historico"))return false;
+    if(window.parent!==window){
+      const frame=window.frameElement;
+      return frame?.dataset?.modulo==="expedicao" && frame.classList.contains("atlas-active");
+    }
+    const paramsHash=new URLSearchParams(String(window.location.hash||"").replace(/^#/,""));
+    const paramsSearch=new URLSearchParams(window.location.search||"");
+    const modulo=paramsHash.get("m")||paramsSearch.get("m");
+    return modulo==="expedicao"||(!modulo&&String(window.location.pathname||"").toLowerCase().endsWith("/expedicao.html"));
+  }catch(_){return false;}
+}
+
+function atlasExpedicaoErroAcesso(e){
+  return ["42501","PGRST301","PGRST302"].includes(String(e?.code))||[401,403].includes(Number(e?.status));
+}
+function atlasExpedicaoPodeAtualizar(){
+  return atlasExpedicaoModuloAtivo()&&!document.hidden&&navigator.onLine!==false&&
+    atlasCatalogoOnline&&atlasCatalogoPronto&&!atlasCatalogoCarregando&&!atlasCargaGeral&&
+    !atlasExpAtualizacaoEmCurso&&atlasExpedicaoInterfaceLivre();
+}
+function atlasExpedicaoInterfaceLivre(){
+  return !document.querySelector('.modal-bg.ativo,.modal.ativo,[aria-modal="true"]:not([hidden])')&&
+    !document.activeElement?.matches?.('input,textarea,select,[contenteditable="true"]');
+}
+async function atlasExpedicaoAtualizarSilencioso(){
+  if(!atlasExpAtualizacaoPendente || !atlasExpedicaoModuloAtivo() || document.hidden)return;
+  if(!atlasExpedicaoPodeAtualizar())return;
+  atlasExpAtualizacaoEmCurso=true;
+  atlasExpAtualizacaoPendente=false;
+  const alterados=atlasExpReconciliarPedidos?null:[...atlasExpPedidosAlterados];
+  atlasExpReconciliarPedidos=false;atlasExpPedidosAlterados.clear();
+  const uid=atlasUsuarioCacheExp();
+  const marca=localStorage.getItem('bdr_login_cache_em'),revisao=atlasCargaRevisao;
+  const valida=()=>uid===atlasUsuarioCacheExp()&&marca===localStorage.getItem('bdr_login_cache_em')&&
+    revisao===atlasCargaRevisao&&atlasExpedicaoModuloAtivo()&&!document.hidden&&!atlasCargaGeral&&atlasExpedicaoInterfaceLivre();
+  try{
+    if(await window.AtlasSessao?.validar({exigirAuth:true})!=="valida")return;
+    if(!valida()){atlasExpAtualizacaoPendente=true;return;}
+    // Atualiza apenas pedidos e a página atual do catálogo. Não recarrega
+    // obra operacional, imagens de referência nem carrinho persistido.
+    await carregarPedidos({silenciosa:true,valida,alterados});
+    if(!valida()){atlasExpAtualizacaoPendente=true;return;}
+    atualizarKPIs();renderizarPedidos();
+    await renderizarCatalogo(true,true,true);
+    if(valida())atlasExpUltimaAtualizacao=Date.now();
+    else atlasExpAtualizacaoPendente=true;
+  }catch(e){
+    if(uid!==atlasUsuarioCacheExp()||marca!==localStorage.getItem('bdr_login_cache_em')||revisao!==atlasCargaRevisao)return;
+    if(atlasExpedicaoErroAcesso(e)){
+      atlasCatalogoPronto=false;atlasCatalogoOnline=false;itensCatalogo=[];pedidos=[];
+      window.itensCatalogo=itensCatalogo;window.pedidos=pedidos;
+      document.getElementById('catalogoGrid')?.replaceChildren();
+      renderizarPedidos();atlasExpedicaoExibirErroCarga(e);
+    }else atlasExpAtualizacaoPendente=true;
+  }
+  finally{
+    atlasExpAtualizacaoEmCurso=false;
+    if(atlasExpAtualizacaoPendente)atlasExpReconciliarPedidos=true;
   }
 }
-
-function atlasExpedicaoAgendarAtualizacaoRealtime(){
-  if(!atlasExpedicaoModuloAtivo()) return;
+function atlasExpedicaoAgendarAtualizacaoRealtime(payload){
+  atlasExpMotorCentral()?.invalidarLeituras?.();
+  const id=Number(payload?.new?.id);
+  if(["INSERT","UPDATE"].includes(payload?.eventType)&&Number.isSafeInteger(id)&&id>0){
+    atlasExpPedidosAlterados.add(id);
+    if(atlasExpPedidosAlterados.size>10){atlasExpReconciliarPedidos=true;atlasExpPedidosAlterados.clear();}
+  }else atlasExpReconciliarPedidos=true;
+  atlasExpAtualizacaoPendente=true;
+  if(!atlasExpedicaoModuloAtivo()||document.hidden)return;
   clearTimeout(atlasExpedicaoRealtimeTimer);
-  atlasExpedicaoRealtimeTimer = setTimeout(() => {
-    carregarTudo().catch(e => console.warn("BDR Expedição: falha ao atualizar em tempo real:", e?.message || e));
-  }, 350);
+  atlasExpedicaoRealtimeTimer=setTimeout(()=>void atlasExpedicaoAtualizarSilencioso(),350);
 }
+function atlasExpedicaoAoAtivar(){
+  if(!atlasExpedicaoModuloAtivo()||document.hidden)return;
+  if(Date.now()-atlasExpUltimaAtualizacao>15000){
+    atlasExpAtualizacaoPendente=true;atlasExpReconciliarPedidos=true;
+  }
+  void atlasExpedicaoAtualizarSilencioso();
+}
+window.addEventListener("atlas:ativar",atlasExpedicaoAoAtivar);
+window.addEventListener("atlas:desativar",()=>clearTimeout(atlasExpedicaoRealtimeTimer));
 
+let atlasRPSyncEmCurso=false,atlasRPSyncTimer=null,atlasRPSyncPendente=false;
+function atlasRPFilaAssinatura(){
+  return JSON.stringify([atlasRemessasPatrimoniais,[...atlasRPReceberIds].sort(),[...atlasFiscalRemessasIds].sort(),atlasRemessasErro]);
+}
+async function atlasSincronizarFilaRP(){
+  if(!atlasExpedicaoModuloAtivo()||document.hidden||navigator.onLine===false)return;
+  if(atlasRPSyncEmCurso){atlasRPSyncPendente=true;return;}
+  atlasRPSyncEmCurso=true;
+  try{
+    if(atlasCargaGeral)await atlasCargaGeral;
+    if(!atlasExpedicaoModuloAtivo()||document.hidden||navigator.onLine===false)return;
+    const antes=atlasRPFilaAssinatura();
+    await atlasCarregarRemessasPatrimoniais();
+    if(atlasExpedicaoModuloAtivo()&&!document.hidden&&antes!==atlasRPFilaAssinatura())renderizarPedidos();
+  }catch(e){console.warn("Atlas RP: falha na atualização automática",e?.message||e);}
+  finally{
+    atlasRPSyncEmCurso=false;
+    if(atlasRPSyncPendente){
+      atlasRPSyncPendente=false;
+      if(atlasExpedicaoModuloAtivo()&&!document.hidden)setTimeout(atlasSincronizarFilaRP,150);
+    }
+  }
+}
+function atlasIniciarSyncRP(){
+  if(atlasRPSyncTimer!==null)return;
+  atlasRPSyncTimer=setInterval(()=>{
+    void atlasSincronizarFilaRP();
+    if(atlasExpAtualizacaoPendente)void atlasExpedicaoAtualizarSilencioso();
+  },8000);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)void atlasSincronizarFilaRP();});
+  window.addEventListener("focus",()=>void atlasSincronizarFilaRP());
+  window.addEventListener("atlas:ativar",()=>void atlasSincronizarFilaRP());
+  window.addEventListener("atlas:rp-notificacao",()=>void atlasSincronizarFilaRP());
+}
 function atlasExpedicaoIniciarRealtime(){
+  atlasIniciarSyncRP();
   const banco = db();
   if(!banco?.channel) return;
 
@@ -1866,7 +2184,7 @@ if(document.readyState === "loading"){
 
 window.addEventListener("online", async () => {
   try{ window.bdrResetOnlineReal?.(); }catch(e){}
-  await carregarTudo();
+  try{await carregarTudo();}catch(e){console.warn("BDR Expedição: falha ao reconectar:",e?.message||e);}
 });
 
 
@@ -2057,7 +2375,7 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     const itens = itensDoPedidoLocal(p);
     if(!itens.length){ alert("Pedido sem itens carregados."); return; }
 
-    document.getElementById("modalTitulo").innerText = "Autorizar parcial - " + (p.codigo || ("PED-" + p.id));
+    document.getElementById("modalTitulo").innerText = "Autorizar parcial - PED-" + p.id;
     document.getElementById("modalConteudo").innerHTML = `
       <div class="info-box" style="margin-top:0">Escolha item por item. O Atlas vai definir o status geral automaticamente: APROVADO, RECUSADO ou APROVADO_PARCIAL.</div>
       <div style="display:grid;gap:10px;margin-top:12px">
@@ -2403,7 +2721,6 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       <div class="atlas-pedido-row">
         <div>
           <div class="atlas-pedido-numero">${esc(pedidoCurtoAtlas(p))}</div>
-          <span class="atlas-pedido-codigo">${esc(p.codigo || "")}</span>
         </div>
         <div class="atlas-pedido-main">
           <div class="atlas-pedido-destino">${esc(destino)}</div>
@@ -2461,7 +2778,6 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       <div class="atlas-modal-pedido-head">
         <div>
           <div class="atlas-modal-pedido-num">${esc(pedidoCurtoAtlas(p))}</div>
-          <div class="atlas-modal-pedido-codigo">Código completo: ${esc(p.codigo || "-")}</div>
         </div>
         <span class="badge-status ${statusClass(st)}">${esc(st)}</span>
       </div>
@@ -2579,7 +2895,6 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     try{
       document.querySelectorAll(`button[onclick*="${id}"]`).forEach(btn => { btn.disabled = true; btn.innerText = "Concluindo..."; });
       if(window.AtlasLogistica?.finalizarSeparacao){
-        console.log("📦 Atlas Logística: finalizando separação", id);
         await window.AtlasLogistica.finalizarSeparacao(id);
       }else if(window.AtlasWorkflow?.finalizarSeparacao){
         await window.AtlasWorkflow.finalizarSeparacao(id);
@@ -2704,9 +3019,9 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       .atlas-rec-pedido{display:flex;align-items:center;gap:8px;min-width:0}.atlas-rec-pedido-num{font-size:24px;line-height:1;font-weight:950;color:#0f172a;white-space:nowrap}.atlas-rec-codigo{font-size:10px;line-height:1.15;color:#64748b;font-weight:800;margin-top:5px;white-space:nowrap;letter-spacing:-.15px}
       .atlas-rec-etapas{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;position:relative;min-width:0;padding:0 4px}.atlas-rec-etapas:before{content:"";position:absolute;top:13px;left:10%;right:10%;height:2px;background:#dbe4ef;z-index:0}.atlas-rec-etapa{position:relative;z-index:1;text-align:center;font-size:9px;line-height:1.15;min-width:0;white-space:normal;color:#64748b;font-weight:800}.atlas-rec-etapa i{width:27px;height:27px;border-radius:50%;display:flex;align-items:center;justify-content:center;margin:0 auto 5px;background:#e2e8f0;color:#64748b;font-style:normal}.atlas-rec-etapa.ok i{background:#16a34a;color:#fff}.atlas-rec-etapa.atual i{background:#2563eb;color:#fff}.atlas-rec-etapa.atual{color:#0f172a}
       .atlas-rec-resumo{display:grid;grid-template-columns:1.05fr 1.15fr 1.15fr 1.15fr;gap:8px;margin:12px 0}.atlas-rec-card{border:1px solid #e2e8f0;background:#f8fafc;border-radius:12px;padding:9px 11px;min-width:0}.atlas-rec-card small{display:block;font-size:9px;color:#64748b;font-weight:900;text-transform:uppercase;margin-bottom:3px}.atlas-rec-card b{display:block;font-size:12px;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.atlas-rec-card span{display:block;font-size:10px;color:#64748b;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .atlas-rec-transporte{display:grid;grid-template-columns:auto 1fr 1fr 1fr auto;gap:12px;align-items:center;background:#eff6ff;border:1px solid #dbeafe;border-radius:12px;padding:10px 12px;margin-bottom:12px}.atlas-rec-transporte strong{font-size:12px;color:#0f172a}.atlas-rec-transporte small{display:block;color:#64748b;font-size:9px;font-weight:900;text-transform:uppercase}.atlas-rec-transporte b{font-size:11px;color:#0f172a}.atlas-rec-link{border:1px solid #bfdbfe;background:#fff;color:#1d4ed8;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:900;cursor:pointer}
+      .atlas-rec-transporte{display:grid;grid-template-columns:auto 1fr 1fr 1fr;gap:12px;align-items:center;background:#eff6ff;border:1px solid #dbeafe;border-radius:12px;padding:10px 12px;margin-bottom:12px}.atlas-rec-transporte strong{font-size:12px;color:#0f172a}.atlas-rec-transporte small{display:block;color:#64748b;font-size:9px;font-weight:900;text-transform:uppercase}.atlas-rec-transporte b{font-size:11px;color:#0f172a}.atlas-rec-link{border:1px solid #bfdbfe;background:#fff;color:#1d4ed8;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:900;cursor:pointer}
       .atlas-rec-secao{border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;margin-bottom:10px}.atlas-rec-secao-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:#fff;font-size:12px;font-weight:950;color:#0f172a}.atlas-rec-busca{width:min(250px,42vw);border:1px solid #dbe2ea;border-radius:9px;padding:7px 10px;font-size:10px}.atlas-rec-itens{max-height:180px;overflow-y:auto;overflow-x:hidden}.atlas-rec-item{display:grid;grid-template-columns:30px minmax(145px,1.35fr) minmax(110px,1.15fr) 68px 42px;gap:8px;align-items:center;padding:9px 12px;border-top:1px solid #eef2f7;font-size:11px}.atlas-rec-item-num{width:26px;height:26px;border-radius:9px;background:#eff6ff;color:#2563eb;display:flex;align-items:center;justify-content:center;font-weight:950}.atlas-rec-item-cod{font-weight:950;color:#0f172a}.atlas-rec-item-desc{color:#334155}.atlas-rec-qtd{font-weight:900;text-align:center}
-      .atlas-rec-obs{padding:9px 12px;border-radius:12px;background:#fff7ed;border:1px solid #fed7aa;color:#7c2d12;font-size:11px;margin-bottom:10px}.atlas-rec-compactos{display:grid;grid-template-columns:1fr 1fr;gap:8px}.atlas-rec-dobra{border:1px solid #e2e8f0;border-radius:11px;background:#fff}.atlas-rec-dobra summary{list-style:none;cursor:pointer;padding:9px 12px;font-size:11px;font-weight:900;color:#0f172a;display:flex;justify-content:space-between}.atlas-rec-dobra summary::-webkit-details-marker{display:none}.atlas-rec-dobra-conteudo{padding:0 12px 10px;font-size:10px;color:#475569;line-height:1.55}.atlas-rec-doc-btn{border:0;background:#eff6ff;color:#1d4ed8;border-radius:8px;padding:7px 9px;font-size:10px;font-weight:900;cursor:pointer;margin:2px 5px 2px 0}.atlas-rec-doc-btn.print{background:#f1f5f9;color:#0f172a}
+      .atlas-rec-obs{padding:9px 12px;border-radius:12px;background:#fff7ed;border:1px solid #fed7aa;color:#7c2d12;font-size:11px;margin-bottom:10px}.atlas-rec-compactos{display:grid;grid-template-columns:1fr 1fr;gap:8px}.atlas-rec-dobra{border:1px solid #e2e8f0;border-radius:11px;background:#fff}.atlas-rec-dobra-titulo{padding:9px 12px;font-size:11px;font-weight:900;color:#0f172a}.atlas-rec-dobra-conteudo{padding:0 12px 10px;font-size:10px;color:#475569;line-height:1.55}.atlas-rec-doc-btn{border:0;background:#eff6ff;color:#1d4ed8;border-radius:8px;padding:7px 9px;font-size:10px;font-weight:900;cursor:pointer;margin:2px 5px 2px 0}.atlas-rec-doc-btn.print{background:#f1f5f9;color:#0f172a}
       .atlas-rec-footer{flex:0 0 auto;display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:11px 18px;border-top:1px solid #e5e7eb;background:#fff;box-shadow:0 -5px 18px rgba(15,23,42,.05)}.atlas-rec-footer button{border:0;border-radius:10px;padding:10px 15px;font-size:12px;font-weight:950;cursor:pointer}.atlas-rec-confirmar{background:#15803d;color:#fff;margin-left:auto}.atlas-rec-historico-ok{background:#eff6ff;color:#1d4ed8}
       @media(max-width:800px){#modalDetalhe.atlas-recebimento .modal{width:100%;max-height:calc(100dvh - 12px)}.atlas-rec-top{grid-template-columns:1fr}.atlas-rec-resumo{grid-template-columns:1fr 1fr}.atlas-rec-transporte{grid-template-columns:1fr 1fr}.atlas-rec-transporte strong,.atlas-rec-transporte .atlas-rec-link{grid-column:1/-1}.atlas-rec-item{grid-template-columns:30px 1fr 70px}.atlas-rec-item-desc{grid-column:2}.atlas-rec-item-un{display:none}.atlas-rec-compactos{grid-template-columns:1fr}}
     `;
@@ -2799,12 +3114,12 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       ? `<b>✓ Remessa recebida</b><br>Saída: ${escLog(dataSaida)}<br>Recebimento: ${escLog(dataRecebimento)}${p.usuario_recebimento_obra||p.usuario_recebimento?` • Por: ${escLog(p.usuario_recebimento_obra||p.usuario_recebimento)}`:""}<br>Motorista: ${escLog(p.motorista_nome||"-")} • Placa: ${escLog(p.veiculo_placa||"-")} • Transportadora: ${escLog(p.transportadora||"-")}<br>${escLog(origem)} → ${escLog(destino)}`
       : `<b>${contextoRecebimento?"Aguardando conferência no destino":"Em trânsito"}</b><br>Saída: ${escLog(dataSaida)}<br>Motorista: ${escLog(p.motorista_nome||"-")} • Placa: ${escLog(p.veiculo_placa||"-")} • Transportadora: ${escLog(p.transportadora||"-")}<br>${escLog(origem)} → ${escLog(destino)}`;
 
-    const docs = `<button class="atlas-rec-doc-btn" type="button" onclick="abrirRomaneioRecebimentoAtlas(${Number(p.id)})">📄 Ver Romaneio ${Number(p.id)}</button><button class="atlas-rec-doc-btn print" type="button" onclick="imprimirRomaneioRecebimentoAtlas(${Number(p.id)})">🖨 Imprimir novamente</button>${p.numero_nfe?`<div style="margin-top:6px"><b>NF-e:</b> ${escLog(p.numero_nfe)}${p.serie_nfe?` • Série ${escLog(p.serie_nfe)}`:""}${p.chave_nfe?`<br><b>Chave:</b> ${escLog(p.chave_nfe)}`:""}</div>`:""}`;
+    const docs = `<button class="atlas-rec-doc-btn" type="button" onclick="abrirRomaneioRecebimentoAtlas(${Number(p.id)})">📄 Ver Romaneio PED-${Number(p.id)}</button><button class="atlas-rec-doc-btn print" type="button" onclick="imprimirRomaneioRecebimentoAtlas(${Number(p.id)})">🖨 Imprimir novamente</button>${p.numero_nfe?`<div style="margin-top:6px"><b>NF-e:</b> ${escLog(p.numero_nfe)}${p.serie_nfe?` • Série ${escLog(p.serie_nfe)}`:""}${p.chave_nfe?`<br><b>Chave:</b> ${escLog(p.chave_nfe)}`:""}</div>`:""}`;
 
     box.innerHTML=`
       <div class="atlas-rec-scroll">
         <div class="atlas-rec-top">
-          <div class="atlas-rec-pedido"><div><div class="atlas-rec-pedido-num">${escLog(pedidoCurtoLog(p))}</div><div class="atlas-rec-codigo">${escLog(p.codigo||"-")}</div></div><span class="badge-status ${statusClass(st)}">${statusVisual}</span></div>
+          <div class="atlas-rec-pedido"><div><div class="atlas-rec-pedido-num">${escLog(pedidoCurtoLog(p))}</div></div><span class="badge-status ${statusClass(st)}">${statusVisual}</span></div>
           <div class="atlas-rec-etapas" aria-label="Etapas da remessa">${etapasRemessaAtlas(st,contextoRecebimento)}</div>
         </div>
         <div class="atlas-rec-resumo">
@@ -2813,14 +3128,14 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
           <div class="atlas-rec-card"><small>Destino</small><b>${escLog(destino)}</b></div>
           <div class="atlas-rec-card"><small>${finalizado?"Recebido em":"Data de saída"}</small><b>${escLog(finalizado?dataRecebimento:dataSaida)}</b>${finalizado&&p.usuario_recebimento_obra?`<span>${escLog(p.usuario_recebimento_obra)}</span>`:""}</div>
         </div>
-        <div class="atlas-rec-transporte"><strong>🚚 Transporte</strong><div><small>Motorista</small><b>${escLog(p.motorista_nome||"-")}</b></div><div><small>Placa</small><b>${escLog(p.veiculo_placa||"-")}</b></div><div><small>Transportadora</small><b>${escLog(p.transportadora||"-")}</b></div><button class="atlas-rec-link" type="button" onclick="document.getElementById('atlasRecHistorico')?.setAttribute('open','open')">Ver detalhes</button></div>
+        <div class="atlas-rec-transporte"><strong>🚚 Transporte</strong><div><small>Motorista</small><b>${escLog(p.motorista_nome||"-")}</b></div><div><small>Placa</small><b>${escLog(p.veiculo_placa||"-")}</b></div><div><small>Transportadora</small><b>${escLog(p.transportadora||"-")}</b></div></div>
         <div class="atlas-rec-secao"><div class="atlas-rec-secao-head"><span>📦 ${finalizado?"Itens da remessa":"Itens para conferência"} (${itens.length})</span>${itens.length>4?'<input class="atlas-rec-busca" placeholder="Buscar na lista..." oninput="filtrarItensRecebimentoAtlas(this.value)">':''}</div><div class="atlas-rec-itens" id="atlasRecItens">
           ${itens.length?itens.map((i,idx)=>{const cod=codigoItemRecebimentoAtlas(i),nome=nomeItemRecebimentoAtlas(i),qtd=Number(i.quantidade_separada||i.quantidade||1);return `<div class="atlas-rec-item" data-busca="${escLog((cod+' '+nome).toLowerCase())}"><div class="atlas-rec-item-num">${idx+1}</div><div class="atlas-rec-item-cod">${escLog(cod)}</div><div class="atlas-rec-item-desc">${escLog(nome)}</div><div class="atlas-rec-qtd">Qtd. ${escLog(qtd)}</div><div class="atlas-rec-item-un">${escLog(i.unidade||"UN")}</div></div>`}).join(""):'<div class="cart-empty">Nenhum item carregado.</div>'}
         </div></div>
         ${p.observacao?`<div class="atlas-rec-obs"><b>📝 Observação do solicitante</b><br>${escLog(p.observacao)}</div>`:""}
         <div class="atlas-rec-compactos">
-          <details class="atlas-rec-dobra" id="atlasRecHistorico"><summary><span>📄 Histórico da remessa</span><span>⌄</span></summary><div class="atlas-rec-dobra-conteudo">${historicoTexto}</div></details>
-          <details class="atlas-rec-dobra"><summary><span>🧾 Documentos relacionados</span><span>⌄</span></summary><div class="atlas-rec-dobra-conteudo">${docs}</div></details>
+          <section class="atlas-rec-dobra" id="atlasRecHistorico"><div class="atlas-rec-dobra-titulo">📄 Histórico da remessa</div><div class="atlas-rec-dobra-conteudo">${historicoTexto}</div></section>
+          <section class="atlas-rec-dobra"><div class="atlas-rec-dobra-titulo">🧾 Documentos relacionados</div><div class="atlas-rec-dobra-conteudo">${docs}</div></section>
         </div>
       </div>
       ${contextoRecebimento?`<div class="atlas-rec-footer"><button class="atlas-rec-confirmar" type="button" onclick="confirmarRecebimentoAtlas(${Number(p.id)})">✓ Confirmar recebimento</button></div>`:finalizado?`<div class="atlas-rec-footer"><button class="atlas-rec-historico-ok" type="button" onclick="imprimirRomaneioRecebimentoAtlas(${Number(p.id)})">🖨 Imprimir Romaneio</button></div>`:""}`;
@@ -3055,7 +3370,7 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     if(!p) return;
 
     document.getElementById("modalTitulo").innerText =
-      "Registrar NF-e - " + (p.codigo || ("PED-" + p.id));
+      "Registrar NF-e - PED-" + p.id;
 
     document.getElementById("modalConteudo").innerHTML = `
       <div class="info-box" style="margin-top:0">
@@ -3379,6 +3694,30 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     }
   }
 
+  // PED e RP têm sequências de IDs independentes. Ordenar pela data do evento,
+  // usando UTC para timestamps legados sem fuso, gravados em ISO pelo Atlas.
+  function atlasTempoFila(...datas){
+    for(const valor of datas){
+      if(!valor)continue;
+      let texto=String(valor).trim().replace(" ","T");
+      if(/^\d{4}-\d{2}-\d{2}T/.test(texto)&&!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(texto))texto+="Z";
+      const tempo=Date.parse(texto);
+      if(Number.isFinite(tempo))return tempo;
+    }
+    return 0;
+  }
+  function atlasTempoPedidoFila(p,id){
+    const criado=[p.data_criacao,p.criado_em];
+    if(id==="listaHistorico")return atlasTempoFila(p.data_recebimento_obra,p.data_recebimento,p.updated_at,...criado);
+    if(id==="listaTransito"||id==="listaReceber")return atlasTempoFila(p.data_saida_cd,...criado);
+    return atlasTempoFila(...criado);
+  }
+  function atlasOrdenarFila(el){
+    if(!el)return;
+    const cards=[...el.children].filter(c=>c.classList.contains('pedido-card'));
+    cards.sort((a,b)=>Number(b.dataset.atlasOrdemFila||0)-Number(a.dataset.atlasOrdemFila||0)||Number(b.dataset.atlasIdFila||0)-Number(a.dataset.atlasIdFila||0));
+    for(const card of cards)el.appendChild(card);
+  }
   function atlasListaEscopo(id, arr, vazio){
     const el = document.getElementById(id);
     if(!el) return;
@@ -3388,25 +3727,25 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     }
     el.innerHTML = arr.map(p => {
       const html=typeof pedidoHTML === "function" ? pedidoHTML(p) : "";
-      if(id!=="listaHistorico" || !html)return html;
-      const tempo=Date.parse(p.data_recebimento_obra||p.data_recebimento||p.updated_at||p.data_criacao||p.criado_em||'')||0;
-      return html.replace('class="pedido-card',`data-atlas-ordem-historico="${tempo}" class="pedido-card`);
+      const tempo=atlasTempoPedidoFila(p,id);
+      return html.replace('class="pedido-card',`data-atlas-ordem-fila="${tempo}" data-atlas-id-fila="${Number(p.id)||0}" class="pedido-card`);
     }).join("");
+    atlasOrdenarFila(el);
   }
 
   /* Mantém exatamente as classes e a grade compacta dos pedidos do Atlas.
      Os IDs das remessas não são tratados como IDs de pedidos de retirada. */
-  function atlasCardRemessaPatrimonial(r){
+  function atlasCardRemessaPatrimonial(r,painel){
     const origem = r.obra_origem_nome || nomeObra(r.obra_origem_id);
     const destino = r.obra_destino_nome || nomeObra(r.obra_destino_id);
-    const codigo = String(r.codigo || ("RP-" + r.id));
-    const status = String(r.status || "").toUpperCase().replaceAll("_", " ");
+    const rawStatus = String(r.status || "").toUpperCase();
+    const status = ({"ESTOQUE":"ESTOQUE","EM_USO":"EM USO","ANALISE_FISCAL":"ANÁLISE FISCAL","AGUARDANDO_NFE":"AGUARDANDO NF-E","AGUARDANDO_EXPEDICAO":"LIBERADO","EM_TRANSITO":"EM TRÂNSITO","MANUTENCAO":"MANUTENÇÃO","BAIXADO":"BAIXADO","RESERVADO":"RESERVADO"})[rawStatus] || rawStatus.replaceAll("_"," ");
+    const pendenteFiscal=["ANALISE_FISCAL","AGUARDANDO_NFE","AGUARDANDO_EXPEDICAO"].includes(rawStatus);
     const quantidade = Number(r.total_itens || 0);
-    return `<div class="pedido-card atlas-pedido-compacto" data-atlas-ordem-historico="${Date.parse(r.recebido_em||r.enviado_em||'')||0}" data-remessa-patrimonial="${Number(r.id)}">
+    return `<div class="pedido-card atlas-pedido-compacto" data-atlas-ordem-fila="${painel==='listaHistorico'?atlasTempoFila(r.recebido_em,r.enviado_em):atlasTempoFila(r.enviado_em)}" data-atlas-id-fila="${Number(r.id)||0}" data-remessa-patrimonial="${Number(r.id)}">
       <div class="atlas-pedido-row">
         <div>
           <div class="atlas-pedido-numero">RP-${Number(r.id)}</div>
-          <span class="atlas-pedido-codigo">${esc(codigo)}</span>
         </div>
         <div class="atlas-pedido-main">
           <div class="atlas-pedido-destino">${esc(destino)}</div>
@@ -3417,47 +3756,17 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
           <span class="badge-status ${statusClass(r.status)}">${esc(status)}</span>
           <div class="pedido-small">${quantidade} item(ns)</div>
         </div>
-        <div class="atlas-pedido-actions"><button class="atlas-btn-abrir" type="button" onclick="atlasAbrirRemessaPatrimonial(${Number(r.id)})">Abrir</button></div>
+        <div class="atlas-pedido-actions"><button class="atlas-btn-abrir" type="button" onclick="${pendenteFiscal?'atlasAbrirRomaneioPatrimonial':'atlasAbrirRemessaPatrimonial'}(${Number(r.id)})">${pendenteFiscal?'Romaneio':'Abrir'}</button></div>
       </div>
     </div>`;
   }
 
   /* RP utiliza a apresentação oficial do modal, mas nunca o identificador
      nem as operações de um PED. Não altera a proteção de pedidos existente. */
-  // RP e PED são fluxos distintos. O recebimento da RP utiliza a RPC
-  // patrimonial existente e exige a obra OPERACIONAL de destino, não só
-  // o acesso de consulta a obras liberadas ou o perfil MASTER/ADMIN.
+  // RP: o banco valida vínculo de atuação e permissão de própria remessa.
   const atlasRPRecebimentosEmAndamento = new Set();
-
   function atlasPodeReceberRemessaPatrimonial(remessa){
-    if(atlasNorm(remessa?.status).replaceAll(" ","_") !== "EM_TRANSITO") return false;
-    const destinoId=Number(remessa?.obra_destino_id || 0);
-    if(!destinoId || destinoId !== Number(atlasObraOperacionalId || 0)) return false;
-    const usuario=atlasUsuario();
-    if(Number(usuario?.id || usuario?.usuario_id || 0) === 1) return true;
-    // Falhar fechado se o gestor de permissões não estiver carregado.
-    return window.BDRMenuPermissoes?.temPermissao?.("PATRIMONIO_MOVIMENTAR",usuario) === true;
-  }
-
-  async function atlasNotificarOrigemRP(remessa, usuario, divergencia){
-    const destinatario=Number(remessa?.solicitado_por_id || remessa?.enviado_por_id || 0);
-    if(!destinatario || destinatario === Number(usuario?.id || usuario?.usuario_id || 0)) return;
-    const gestor=window.AtlasGestorNotificacoes;
-    if(typeof gestor?.criarNotificacao !== "function"){
-      console.warn("Atlas RP: serviço de notificações indisponível. Recebimento já registrado.");
-      return;
-    }
-    const tipo=divergencia?"PATRIMONIO_TRANSFERENCIA_DIVERGENCIA":"PATRIMONIO_TRANSFERENCIA_RECEBIDA";
-    await gestor.criarNotificacao({
-      usuario_destino_id:destinatario,
-      empresa_id:Number(remessa.empresa_id || usuario?.empresa_id || 17),
-      tipo,
-      titulo:divergencia?"⚠ Divergência no recebimento de patrimônio":"✓ Transferência patrimonial recebida",
-      mensagem:`Remessa ${remessa.codigo || "RP-"+remessa.id}: ${divergencia?"divergência registrada":"recebimento confirmado"} por ${usuario.nome || usuario.usuario || "responsável"} em ${remessa.obra_destino_nome || "obra de destino"}.`,
-      link:"atlas.html?m=patrimonio&remessas=historico",
-      obra_origem_id:remessa.obra_origem_id,
-      obra_destino_id:remessa.obra_destino_id
-    });
+    return atlasNorm(remessa?.status).replaceAll(" ","_")==="EM_TRANSITO" && atlasRPReceberIds.has(Number(remessa?.id));
   }
 
   window.atlasConfirmarRecebimentoRemessaPatrimonial=async function(id){
@@ -3465,7 +3774,7 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     if(!Number.isSafeInteger(remessaId) || remessaId < 1 || atlasRPRecebimentosEmAndamento.has(remessaId)) return;
     const remessa=atlasRemessasPatrimoniais.find(r=>Number(r.id)===remessaId);
     if(!remessa || !atlasPodeReceberRemessaPatrimonial(remessa)){
-      return atlasToast("⚠ Somente a obra operacional de destino, com permissão de movimentação, pode receber esta remessa.");
+      return atlasToast("⚠ Recebimento não autorizado. Confira o acesso à obra de destino e a permissão para receber a própria remessa.");
     }
     atlasRPRecebimentosEmAndamento.add(remessaId);
     const botao=document.getElementById("atlasRPBtnReceber");
@@ -3486,7 +3795,7 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
 
       // Não confiar no estado de uma tela que pode estar aberta há minutos.
       // A RPC é a autoridade final sobre a transação, mas revalidamos também aqui.
-      await carregarContextoOperacionalExpedicao();
+      await atlasAtualizarRecebimentosRP();
       const {data:atual,error:erroLeitura}=await db().from("atlas_patrimonio_remessas")
         .select("*").eq("id",remessaId).maybeSingle();
       if(erroLeitura) throw erroLeitura;
@@ -3494,7 +3803,7 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
         throw new Error("A remessa mudou de situação. Atualize a Expedição antes de tentar novamente.");
       }
       if(!atlasPodeReceberRemessaPatrimonial(atual)){
-        throw new Error("Recebimento não autorizado para sua obra operacional de destino.");
+        throw new Error("Recebimento não autorizado para este funcionário.");
       }
       const usuario=atlasUsuario();
       const localizacao=String(document.getElementById("atlasRPLocalRecebimento")?.value || "").trim();
@@ -3509,15 +3818,15 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       });
       if(error) throw error;
       fecharModalDetalhe();
+      const quantidadeRP=Number(data || 0);
       const confirmacaoRP=decisao.divergencia
-        ?'⚠ Divergência registrada. Patrimônio não transferido até regularização.'
-        :`✓ Remessa recebida com sucesso. ${Number(data || 0)} patrimônio(s) processado(s).`;
-      if(window.bdrAvisoAtlas)window.bdrAvisoAtlas(confirmacaoRP,'Recebimento patrimonial',decisao.divergencia?'warning':'success',7500);
-      else window.AtlasModal?.sucesso?.(confirmacaoRP);
+        ?'Divergência registrada. Patrimônio não transferido até regularização.'
+        :`Remessa recebida com sucesso. ${quantidadeRP} ${quantidadeRP === 1 ? 'patrimônio processado' : 'patrimônios processados'}.`;
+      if(typeof window.bdrAvisoAtlas === "function")window.bdrAvisoAtlas(confirmacaoRP,'Recebimento patrimonial',decisao.divergencia?'warning':'success',7500);
+      else atlasToast((decisao.divergencia?'⚠ ':'✓ ')+confirmacaoRP);
       try{ await carregarTudo(); }
       catch(erroAtualizacao){ console.warn("Atlas RP: recebimento concluído; atualize a lista:",erroAtualizacao); }
-      try{ await atlasNotificarOrigemRP(atual,usuario,!!decisao.divergencia); }
-      catch(erroAviso){ console.warn("Atlas RP: recebimento concluído, falha ao notificar origem:",erroAviso); }
+      // Aviso ao remetente gravado pela RPC na mesma transação.
 
     }catch(erro){
       console.error("Atlas RP: falha ao receber remessa",erro);
@@ -3542,6 +3851,60 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     }
   };
 
+  // Botões documentais exclusivos da RP. PED mantém o fluxo existente.
+  function atlasRPDocumentos(remessaId,fiscal,indisponivel=false){
+    const id=Number(remessaId);
+    if(!Number.isSafeInteger(id)||id<1)return '';
+    const btn=(icone,rotulo,acao)=>'<button type="button" class="atlas-rp-doc-icon" title="'+rotulo+'" aria-label="'+rotulo+'" onclick="'+acao+'"><i class="fa-solid '+icone+'" aria-hidden="true"></i></button>';
+    const linha=(icone,titulo,sub,acoes)=>'<div class="atlas-rp-doc-linha"><i class="fa-solid '+icone+' atlas-rp-doc-tipo" aria-hidden="true"></i><div class="atlas-rp-doc-nome"><b>'+titulo+'</b><small>'+sub+'</small></div><div class="atlas-rp-doc-acoes">'+acoes+'</div></div>';
+    let html=linha('fa-file-lines','Romaneio patrimonial','RP-'+id+' · PDF',
+      btn('fa-eye','Visualizar romaneio','atlasAbrirRomaneioPatrimonial('+id+')')+
+      btn('fa-download','Salvar romaneio em PDF (impressão)','atlasSalvarRomaneioRP('+id+',this)'));
+    if(['NFE_EMITIDA','PDF_TESTE'].includes(fiscal?.decisao)&&fiscal.tem_pdf===true){
+      const teste=fiscal.decisao==='PDF_TESTE';
+      html+=linha('fa-file-pdf',teste?'PDF de teste':'Nota fiscal — DANFE',teste?'Sem validade fiscal · PDF':(fiscal.numero_nfe?'NF-e '+esc(String(fiscal.numero_nfe))+' · PDF':'Documento fiscal · PDF'),
+        btn('fa-eye',teste?'Visualizar PDF de teste':'Visualizar DANFE','atlasVisualizarDocumentoRP('+id+',this)')+
+        btn('fa-download',teste?'Baixar PDF de teste':'Baixar DANFE','atlasBaixarDocumentoRP('+id+',\'PDF\',this)'));
+    }
+    if(fiscal?.decisao==='NFE_EMITIDA'&&fiscal.tem_xml===true)html+=linha('fa-file-code','XML da NF-e','Arquivo fiscal',btn('fa-download','Baixar XML','atlasBaixarDocumentoRP('+id+',\'XML\',this)'));
+    if(fiscal?.decisao==='DISPENSADA')html+='<small>NF-e dispensada pelo Fiscal.</small>';
+    else if(fiscal?.decisao==='EXIGE_NFE')html+='<small>Aguardando NF-e.</small>';
+    else if(fiscal?.decisao==='PDF_TESTE'&&fiscal.tem_pdf!==true)html+='<small>PDF de teste indisponível. Sem validade fiscal.</small>';
+    else if(fiscal?.decisao==='NFE_EMITIDA'&&fiscal.tem_pdf!==true)html+='<small>DANFE indisponível.</small>';
+    else if(!fiscal?.decisao||fiscal.decisao==='PENDENTE')html+='<small>'+(indisponivel?'Documentação fiscal indisponível. Consulte o romaneio.':'Sem NF-e vinculada.')+'</small>';
+    return html+'<div class="atlas-rp-doc-legenda"><span><i class="fa-solid fa-eye" aria-hidden="true"></i> Visualizar</span><span><i class="fa-solid fa-download" aria-hidden="true"></i> Salvar / baixar PDF</span></div>';
+  }
+  async function atlasAcaoDocumentoRP(botao,acao){
+    if(botao?.disabled)return false;
+    if(botao)botao.disabled=true;
+    try{
+      if(!window.AtlasExpedicaoLoader?.modulo)throw new Error('Módulo fiscal indisponível.');
+      await window.AtlasExpedicaoLoader.modulo('fiscal');
+      await acao(window.AtlasRomaneio);
+      return true;
+    }catch(e){if(window.AtlasModal?.erro)window.AtlasModal.erro('Não foi possível acessar o documento: '+(e.message||e));else atlasToast('⚠ '+(e.message||e));return false;}
+    finally{if(botao?.isConnected)botao.disabled=false;}
+  }
+  window.atlasBaixarDocumentoRP=async function(id,tipo,botao){
+    await atlasAcaoDocumentoRP(botao,r=>r.baixarDocumentoRemessa(id,tipo));
+  };
+  window.atlasVisualizarDocumentoRP=async function(id,botao){
+    if(botao?.disabled)return;
+    const aba=window.open('about:blank','_blank');
+    if(!aba)return atlasToast('⚠ Permita a abertura de uma nova aba para visualizar o PDF.');
+    try{aba.opener=null;}catch(_){}
+    const ok=await atlasAcaoDocumentoRP(botao,r=>r.visualizarDocumentoRemessa(id,aba));
+    // location.replace inicia navegação assíncrona: não inspecionar href aqui.
+    if(!ok){try{aba.close();}catch(_){}}
+  };
+  window.atlasSalvarRomaneioRP=async function(id,botao){
+    await atlasAcaoDocumentoRP(botao,async r=>{
+      if(!r?.abrirRemessa||!r?.imprimir)throw new Error('Romaneio indisponível.');
+      await r.abrirRemessa(Number(id));
+      r.imprimir();
+    });
+  };
+
   window.atlasAbrirRemessaPatrimonial = async function(id){
     const remessa = atlasRemessasPatrimoniais.find(r=>Number(r.id)===Number(id));
     if(!remessa) return atlasToast("⚠ Transferência não encontrada. Atualize a tela.");
@@ -3555,61 +3918,98 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       return atlasToast("⚠ Você não possui acesso a esta transferência.");
     }
     try{
-      const {data,error} = await db().from("atlas_patrimonio_remessa_itens")
-        .select("*").eq("remessa_id",Number(id)).order("id",{ascending:true});
-      if(error) throw error;
-      const itens = data || [];
+      // Permissões podem ter sido salvas com a tela aberta.
+      const atual=await db().from("atlas_patrimonio_remessas").select("*").eq("id",Number(id)).maybeSingle();
+      if(atual.error)throw atual.error;
+      if(!atual.data)throw new Error("Remessa indisponível.");
+      Object.assign(remessa,atual.data);
+      if(atlasNorm(remessa.status).replaceAll(" ","_")==="EM_TRANSITO")await atlasAtualizarRecebimentosRP();
+      // A RPC já devolve os itens e os metadados fiscais sem baixar PDF/XML.
+      let fiscal=null,fiscalIndisponivel=false;
+      try{
+        const res=await db().rpc('atlas_rp_piloto_ler',{p_id:Number(id)});
+        if(res.error)throw res.error;
+        fiscal=res.data||null;
+      }catch(e){fiscalIndisponivel=true;console.warn('Atlas RP: documentação fiscal indisponível',e.message||e);}
+      let itens=fiscal?.itens_remessa;
+      if(!Array.isArray(itens)){
+        const {data,error}=await db().from("atlas_patrimonio_remessa_itens").select("*").eq("remessa_id",Number(id)).order("id",{ascending:true});
+        if(error)throw error;
+        itens=data||[];
+      }
       const modal = document.getElementById("modalDetalhe");
       const titulo = document.getElementById("modalTitulo");
       const box = document.getElementById("modalConteudo");
       if(!modal || !box) throw new Error("Modal oficial da Expedição indisponível.");
-      // Usa as classes CSS oficiais carregadas pelo módulo de recebimento.
-      // O CSS é instalado pela função original ao abrir um PED em trânsito.
+      // Estilo exclusivo da RP: não interfere no modal de pedidos PED.
       if(!document.getElementById("atlasRecebimentoRPDetalheCss")){
-        // O CSS oficial é local ao módulo; reproduz apenas as classes existentes
-        // para RP sem modificar o fluxo de pedidos.
-        const css = document.createElement("style");
-        css.id = "atlasRecebimentoRPDetalheCss";
-        css.textContent = `
-          #modalDetalhe.atlas-recebimento .modal{width:min(1160px,calc(100vw - 32px));max-height:calc(100dvh - 28px);overflow:hidden}
-          #modalDetalhe.atlas-recebimento .modal-head{padding:12px 16px}
-          #modalDetalhe.atlas-recebimento .modal-body{padding:0;overflow:hidden;display:flex;flex-direction:column;min-height:0}
-          .atlas-rec-scroll{padding:16px 18px 12px;overflow-y:auto;overflow-x:hidden;min-height:0;box-sizing:border-box}
-          .atlas-rec-top{display:grid;grid-template-columns:minmax(200px,.85fr) minmax(0,1.55fr);gap:18px;align-items:center;padding-bottom:14px;border-bottom:1px solid #e5e7eb}
-          .atlas-rec-pedido{display:flex;align-items:center;gap:8px;min-width:0}
-          .atlas-rec-pedido-num{font-size:24px;line-height:1;font-weight:950;color:#0f172a}
-          .atlas-rec-codigo{font-size:10px;color:#64748b;font-weight:800;margin-top:5px}
-          .atlas-rec-etapas{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;position:relative}
-          .atlas-rec-etapas:before{content:"";position:absolute;top:13px;left:10%;right:10%;height:2px;background:#dbe4ef}
-          .atlas-rec-etapa{position:relative;text-align:center;font-size:9px;color:#64748b;font-weight:800}
-          .atlas-rec-etapa i{width:27px;height:27px;border-radius:50%;display:flex;align-items:center;justify-content:center;margin:0 auto 5px;background:#e2e8f0;font-style:normal}
-          .atlas-rec-etapa.ok i{background:#16a34a;color:#fff}
-          .atlas-rec-etapa.atual i{background:#2563eb;color:#fff}
-          .atlas-rec-resumo{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0}
-          .atlas-rec-card{border:1px solid #e2e8f0;background:#f8fafc;border-radius:12px;padding:9px 11px;min-width:0}
-          .atlas-rec-card small{display:block;font-size:9px;color:#64748b;font-weight:900;text-transform:uppercase;margin-bottom:3px}
-          .atlas-rec-card b{display:block;font-size:12px;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-          .atlas-rec-transporte{display:grid;grid-template-columns:auto 1fr 1fr 1fr auto;gap:12px;align-items:center;background:#eff6ff;border:1px solid #dbeafe;border-radius:12px;padding:10px 12px;margin-bottom:12px}
-          .atlas-rec-transporte strong{font-size:12px}.atlas-rec-transporte small{display:block;font-size:9px;font-weight:900;color:#64748b;text-transform:uppercase}
-          .atlas-rec-transporte b{font-size:11px}.atlas-rec-link{border:1px solid #bfdbfe;background:white;color:#1d4ed8;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:900;cursor:pointer}
-          .atlas-rec-secao{border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;margin-bottom:10px}
-          .atlas-rec-secao-head{padding:9px 12px;font-size:12px;font-weight:950}
-          .atlas-rec-itens{max-height:180px;overflow-y:auto}
-          .atlas-rec-item{display:grid;grid-template-columns:30px minmax(145px,1.35fr) minmax(110px,1.15fr) 68px 42px;gap:8px;align-items:center;padding:9px 12px;border-top:1px solid #eef2f7;font-size:11px}
-          .atlas-rec-item-num{width:26px;height:26px;border-radius:9px;background:#eff6ff;color:#2563eb;display:flex;align-items:center;justify-content:center;font-weight:950}
-          .atlas-rec-item-cod,.atlas-rec-qtd{font-weight:950}.atlas-rec-item-desc{color:#334155}
-          .atlas-rec-compactos{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-          .atlas-rec-dobra{border:1px solid #e2e8f0;border-radius:11px}
-          .atlas-rec-dobra summary{cursor:pointer;padding:9px 12px;font-size:11px;font-weight:900}
-          .atlas-rec-dobra-conteudo{padding:0 12px 10px;font-size:10px;line-height:1.55}
-          .atlas-rp-footer{display:flex;align-items:center;gap:12px;justify-content:space-between;padding:12px 18px;border-top:1px solid #dbe4ef;background:#f8fafc}
-          .atlas-rp-local{display:flex;flex-direction:column;gap:4px;flex:1;min-width:0;color:#475569;font-size:11px;font-weight:800}
-          .atlas-rp-local input{width:100%;box-sizing:border-box;padding:10px;border:1px solid #cbd5e1;border-radius:9px;font:inherit;background:#fff;color:#0f172a}
-          .atlas-rp-confirmar{background:#15803d;border:0;border-radius:10px;color:white;font-size:12px;font-weight:900;padding:12px 16px;cursor:pointer;white-space:nowrap}
-          .atlas-rp-confirmar:disabled{opacity:.55;cursor:wait}
-          .atlas-rp-aviso{padding:11px 18px;margin:0;color:#92400e;background:#fffbeb;font-size:11px;font-weight:800;border-top:1px solid #fde68a}
-          @media(max-width:800px){.atlas-rp-footer{flex-direction:column;align-items:stretch}}
-          @media(max-width:800px){.atlas-rec-top{grid-template-columns:1fr}.atlas-rec-resumo{grid-template-columns:1fr 1fr}.atlas-rec-transporte{grid-template-columns:1fr 1fr}.atlas-rec-item{grid-template-columns:30px 1fr 70px}.atlas-rec-item-desc{grid-column:2}.atlas-rec-item-un{display:none}.atlas-rec-compactos{grid-template-columns:1fr}}
+        const css=document.createElement("style");
+        css.id="atlasRecebimentoRPDetalheCss";
+        css.textContent=`
+          #modalDetalhe:has(.atlas-rp-layout){background:rgba(15,23,42,.53)}
+          #modalDetalhe.atlas-recebimento:has(.atlas-rp-layout) .modal{width:min(680px,calc(100vw - 24px))!important;max-width:680px!important;max-height:calc(100dvh - 24px);padding:0!important;border-radius:13px;overflow:hidden}
+          #modalDetalhe:has(.atlas-rp-layout) .modal-head{padding:10px 14px;background:#fff;color:#991b1b;border-bottom:1px solid #e5e7eb;font-size:13px;font-weight:750}
+          #modalDetalhe:has(.atlas-rp-layout) .fechar-modal{display:grid;place-items:center;min-width:28px;width:28px;height:28px;padding:0!important;border:1px solid #e2e8f0;border-radius:7px;background:#fff;color:#475569;font-size:13px;line-height:1;box-shadow:none}
+          #modalDetalhe:has(.atlas-rp-layout) .fechar-modal:hover{background:#fff1f2;color:#991b1b;border-color:#fecdd3}
+          #modalDetalhe:has(.atlas-rp-layout) .modal-body{padding:0!important;overflow:hidden;display:flex;flex-direction:column;min-height:0}
+          .atlas-rp-layout{display:flex;flex-direction:column;min-height:0;color:#17233a;font-size:12px}
+          .atlas-rp-layout .atlas-rp-scroll{min-height:0;overflow:auto;padding:12px 14px;display:grid;gap:10px;overscroll-behavior:contain}
+          .atlas-rp-layout .atlas-rp-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+          .atlas-rp-layout .atlas-rp-num{font-size:20px;line-height:1.15;font-weight:850;display:flex;gap:8px;align-items:center}
+          .atlas-rp-layout .atlas-rp-etapas{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;position:relative;flex:0 1 350px;min-width:290px;max-width:100%}
+          .atlas-rp-layout .atlas-rp-etapas:before{content:"";position:absolute;top:13px;left:12.5%;right:12.5%;height:2px;background:#dbe4ef}
+          .atlas-rp-layout .atlas-rp-etapa{position:relative;text-align:center;font-size:9px;color:#64748b;font-weight:800;line-height:1.3}
+          .atlas-rp-layout .atlas-rp-etapa i{width:27px;height:27px;border-radius:50%;display:flex;align-items:center;justify-content:center;margin:0 auto 5px;background:#e2e8f0;color:#64748b;font-size:10px;font-style:normal}
+          .atlas-rp-layout .atlas-rp-etapa.ok i{background:#16a34a;color:#fff}
+          .atlas-rp-layout .atlas-rp-etapa.atual i{background:#2563eb;color:#fff}
+          @media(max-width:560px){.atlas-rp-layout .atlas-rp-etapas{flex:1 1 100%;min-width:0;width:100%}}
+          .atlas-rp-layout .atlas-rp-rota{display:grid;grid-template-columns:minmax(0,1fr) 18px minmax(0,1fr);align-items:center;gap:9px;padding:9px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc}
+          .atlas-rp-layout .atlas-rp-rota>i{text-align:center;color:#94a3b8;font-size:12px}
+          .atlas-rp-layout small{display:block;color:#64748b;font-size:10px;line-height:1.4;font-weight:550}
+          .atlas-rp-layout .atlas-rp-rota b{display:block;overflow-wrap:anywhere;font-size:12px;line-height:1.3}
+          .atlas-rp-layout .atlas-rp-meta{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;padding:0 2px}
+          .atlas-rp-layout .atlas-rp-meta b,.atlas-rp-layout .atlas-rp-transporte b{font-size:11px;font-weight:650;overflow-wrap:anywhere}
+          .atlas-rp-layout .atlas-rp-transporte{display:grid;grid-template-columns:minmax(0,1fr) minmax(65px,.6fr) minmax(0,1fr);gap:8px;padding:8px 10px;border-top:1px solid #eef2f7;border-bottom:1px solid #eef2f7}
+          .atlas-rp-layout .atlas-rp-itens{border:1px solid #e2e8f0;border-radius:8px;overflow:hidden}
+          .atlas-rp-layout .atlas-rp-secao-titulo{padding:7px 10px;font-size:11px;font-weight:750;background:#f8fafc;color:#334155}
+          .atlas-rp-layout .atlas-rp-itens-lista{max-height:168px;overflow:auto}
+          .atlas-rp-layout .atlas-rp-item{display:grid;grid-template-columns:minmax(100px,.8fr) minmax(0,1.5fr) auto;gap:8px;align-items:center;padding:8px 10px;border-top:1px solid #eef2f7;font-size:11px}
+          .atlas-rp-layout .atlas-rp-item b,.atlas-rp-layout .atlas-rp-item span{overflow-wrap:anywhere}
+          .atlas-rp-layout .atlas-rp-item .atlas-rp-qtd{white-space:nowrap;color:#475569;font-weight:650}
+          .atlas-rp-layout .atlas-rp-baixo{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;align-items:start}
+          .atlas-rp-layout .atlas-rp-historico,.atlas-rp-layout .atlas-rp-docs{border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;min-width:0}
+          .atlas-rp-layout .atlas-rp-historico summary{cursor:pointer;font-size:11px;font-weight:700;color:#334155}
+          .atlas-rp-layout .atlas-rp-historico p{margin:7px 0 0;font-size:10px;line-height:1.5;color:#475569;overflow-wrap:anywhere}
+          .atlas-rp-layout .atlas-rp-docs{display:grid;gap:5px}
+          .atlas-rp-layout .atlas-rp-docs>strong{font-size:11px;color:#334155;font-weight:700}
+          .atlas-rp-layout .atlas-rp-doc-btn{display:flex;align-items:center;gap:7px;justify-content:flex-start;text-align:left;width:100%;padding:6px 8px;min-height:28px;border:1px solid #dbe4ef;border-radius:6px;background:#fff;color:#174986;font-size:11px;font-weight:700;cursor:pointer;box-shadow:none}
+          .atlas-rp-layout .atlas-rp-doc-btn:hover{background:#f1f5f9}.atlas-rp-layout .atlas-rp-doc-btn:disabled{opacity:.55;cursor:wait}
+          .atlas-rp-layout .atlas-rp-doc-linha{display:flex;align-items:center;gap:7px;min-width:0;border-top:1px solid #eef2f7;padding:7px 0}
+          .atlas-rp-layout .atlas-rp-doc-tipo{width:24px;height:26px;display:grid;place-items:center;flex-shrink:0;border-radius:5px;background:#eff6ff;color:#174986;font-size:12px}
+          .atlas-rp-layout .atlas-rp-doc-nome{min-width:0;flex:1}
+          .atlas-rp-layout .atlas-rp-doc-nome b{display:block;font-size:11px;line-height:1.3;overflow-wrap:anywhere}
+          .atlas-rp-layout .atlas-rp-doc-acoes{display:flex;gap:4px;flex-shrink:0}
+          .atlas-rp-layout .atlas-rp-doc-icon{width:28px;height:28px;display:grid;place-items:center;border:1px solid #dbe4ef;border-radius:6px;background:#fff;color:#174986;padding:0!important;cursor:pointer;box-shadow:none;font-size:12px}
+          .atlas-rp-layout .atlas-rp-doc-icon:hover{background:#eff6ff;border-color:#bfdbfe}
+          .atlas-rp-layout .atlas-rp-doc-icon:disabled{opacity:.5;cursor:wait}
+          .atlas-rp-layout .atlas-rp-doc-legenda{display:flex;flex-wrap:wrap;gap:5px 9px;color:#64748b;font-size:9px;padding-top:3px}
+          .atlas-rp-layout .atlas-rp-doc-legenda i{margin-right:2px}
+          .atlas-rp-layout .atlas-rp-footer{display:flex;align-items:flex-end;gap:8px;padding:10px 14px;border-top:1px solid #e2e8f0;background:#f8fafc;flex-shrink:0}
+          .atlas-rp-layout .atlas-rp-local{display:flex;flex-direction:column;gap:4px;flex:1;min-width:0;color:#475569;font-size:10px;font-weight:650}
+          .atlas-rp-layout .atlas-rp-local input{width:100%;box-sizing:border-box;padding:8px 9px;border:1px solid #cbd5e1;border-radius:7px;font:inherit;font-size:13px;min-height:35px;background:#fff;color:#0f172a}
+          .atlas-rp-layout .atlas-rp-confirmar{background:#15803d;border:0;border-radius:7px;color:#fff;font-size:11px;font-weight:750;padding:9px 12px;min-height:35px;cursor:pointer;white-space:nowrap}
+          .atlas-rp-layout .atlas-rp-confirmar:disabled{opacity:.55;cursor:wait}
+          .atlas-rp-layout .atlas-rp-aviso{padding:9px 14px;margin:0;color:#92400e;background:#fffbeb;font-size:11px;border-top:1px solid #fde68a}
+          @media(max-width:560px){
+            #modalDetalhe.atlas-recebimento:has(.atlas-rp-layout) .modal{width:100%!important;max-height:calc(100dvh - 12px)}
+            .atlas-rp-layout .atlas-rp-scroll{padding:10px;gap:8px}
+            .atlas-rp-layout .atlas-rp-rota{gap:5px;padding:7px}
+            .atlas-rp-layout .atlas-rp-meta,.atlas-rp-layout .atlas-rp-transporte{gap:6px}
+            .atlas-rp-layout .atlas-rp-item{grid-template-columns:minmax(88px,.9fr) minmax(0,1.15fr) auto;gap:5px;padding:7px}
+            .atlas-rp-layout .atlas-rp-baixo{grid-template-columns:1fr}
+            .atlas-rp-layout .atlas-rp-footer{flex-direction:column;align-items:stretch;padding:9px 10px;padding-bottom:max(9px,env(safe-area-inset-bottom))}
+            .atlas-rp-layout .atlas-rp-local input{font-size:16px}
+          }
         `;
         document.head.appendChild(css);
       }
@@ -3619,38 +4019,34 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       const finalizado=["RECEBIDA","RECEBIDO","RECEBIDA_DIVERGENCIA","RECEBIDO_COM_DIVERGENCIA"].includes(String(remessa.status).toUpperCase());
       const aReceber=atlasNorm(remessa.status).replaceAll(" ","_")==="EM_TRANSITO";
       const podeReceber=atlasPodeReceberRemessaPatrimonial(remessa);
-      const avisoRecebimento=Number(atlasObraOperacionalId || 0)!==Number(remessa.obra_destino_id || 0)
-        ? `Recebimento exclusivo da obra de destino. Sua obra operacional é ${nomeObra(atlasObraOperacionalId) || "não identificada"}.`
-        : "Seu usuário não possui a permissão PATRIMONIO_MOVIMENTAR para confirmar o recebimento.";
+      const uReceb=atlasUsuario(), propria=Number(remessa.enviado_por_id)===Number(uReceb?.id||uReceb?.usuario_id);
+      const avisoRecebimento=propria
+        ? "Confira em Usuários a permissão Receber a própria remessa (o OWNER tem acesso global às obras da empresa)."
+        : "Recebimento reservado a funcionários autorizados a movimentar patrimônios na obra de destino.";
       const comDivergencia=["RECEBIDA_DIVERGENCIA","RECEBIDO_COM_DIVERGENCIA"].includes(atlasNorm(remessa.status));
       const etapas = [
         ["Transferido",true],["Em trânsito",aReceber || finalizado],["A receber",finalizado && !comDivergencia],["Recebido",finalizado && !comDivergencia]
       ].map(([label,ok],idx)=>{
         const emDestaque=!finalizado && ((aReceber && idx===(podeReceber?2:1)) || (!aReceber && idx===0));
-        return `<div class="atlas-rec-etapa ${ok?"ok":emDestaque?"atual":""}"><i>${ok?"✓":idx+1}</i>${label}</div>`;
+        return `<div class="atlas-rp-etapa ${ok?"ok":emDestaque?"atual":""}"${emDestaque&&!ok?' aria-current="step"':""}><i aria-hidden="true">${ok?"✓":idx+1}</i>${label}</div>`;
       }).join("");
       modal.classList.add("atlas-recebimento");
-      titulo.textContent="🚚 Detalhes da remessa";
+      titulo.textContent="Detalhes da remessa";
       box.innerHTML=`
-        <div class="atlas-rec-scroll">
-          <div class="atlas-rec-top"><div class="atlas-rec-pedido"><div><div class="atlas-rec-pedido-num">RP-${Number(remessa.id)}</div><div class="atlas-rec-codigo">${e(remessa.codigo)}</div></div><span class="badge-status ${statusClass(remessa.status)}">${e(String(remessa.status).replaceAll("_"," "))}</span></div><div class="atlas-rec-etapas">${etapas}</div></div>
-          <div class="atlas-rec-resumo">
-            <div class="atlas-rec-card"><small>Responsável</small><b>${e(remessa.enviado_por_nome)}</b></div>
-            <div class="atlas-rec-card"><small>Origem</small><b title="${e(origem)}">${e(origem)}</b></div>
-            <div class="atlas-rec-card"><small>Destino</small><b title="${e(destino)}">${e(destino)}</b></div>
-            <div class="atlas-rec-card"><small>Data de saída</small><b>${e(dataBR(remessa.enviado_em))}</b></div>
+        <div class="atlas-rp-layout">
+          <div class="atlas-rp-scroll">
+            <div class="atlas-rp-top"><div class="atlas-rp-num">RP-${Number(remessa.id)} <span class="badge-status ${statusClass(remessa.status)}">${e(String(remessa.status).replaceAll("_"," "))}</span></div><div class="atlas-rp-etapas">${etapas}</div></div>
+            <div class="atlas-rp-rota"><div><small>Origem</small><b>${e(origem)}</b></div><i class="fa-solid fa-arrow-right" aria-hidden="true"></i><div><small>Destino</small><b>${e(destino)}</b></div></div>
+            <div class="atlas-rp-meta"><div><small>Responsável pelo envio</small><b>${e(remessa.enviado_por_nome)}</b></div><div><small>Data da saída</small><b>${e(dataBR(remessa.enviado_em))}</b></div></div>
+            <div class="atlas-rp-transporte"><div><small>Motorista</small><b>${e(remessa.motorista || remessa.motorista_nome || "—")}</b></div><div><small>Placa</small><b>${e(remessa.placa || remessa.veiculo_placa || "—")}</b></div><div><small>Veículo / transportadora</small><b>${e(remessa.veiculo || remessa.transportadora || "—")}</b></div></div>
+            <div class="atlas-rp-itens"><div class="atlas-rp-secao-titulo">Patrimônios (${itens.length})</div><div class="atlas-rp-itens-lista">${itens.map(i=>`<div class="atlas-rp-item"><b>${e(i.codigo_qr)}</b><span>${e(i.nome_bem)}</span><span class="atlas-rp-qtd">1 UN</span></div>`).join("") || '<div class="cart-empty">Nenhum patrimônio encontrado.</div>'}</div></div>
+            <div class="atlas-rp-baixo">
+              <details class="atlas-rp-historico" id="atlasRecHistorico"><summary>Histórico da remessa</summary><p>Saída: ${e(dataBR(remessa.enviado_em))}<br>${e(origem)} → ${e(destino)}<br>Enviado por: ${e(remessa.enviado_por_nome)}${remessa.recebido_em?`<br>Recebimento: ${e(dataBR(remessa.recebido_em))}<br>Recebido por: ${e(remessa.recebido_por_nome)}`:""}${remessa.observacao_recebimento?`<br>Observação: ${e(remessa.observacao_recebimento)}`:""}</p></details>
+              <section class="atlas-rp-docs"><strong>Documentos da remessa</strong>${atlasRPDocumentos(remessa.id,fiscal,fiscalIndisponivel)}</section>
+            </div>
           </div>
-          <div class="atlas-rec-transporte"><strong>🚚 Transporte</strong><div><small>Motorista</small><b>${e(remessa.motorista_nome)}</b></div><div><small>Placa</small><b>${e(remessa.veiculo_placa)}</b></div><div><small>Transportadora</small><b>${e(remessa.transportadora)}</b></div><button class="atlas-rec-link" type="button" onclick="document.getElementById('atlasRecHistorico')?.setAttribute('open','open')">Ver detalhes</button></div>
-          <div class="atlas-rec-secao"><div class="atlas-rec-secao-head">📦 Patrimônios da transferência (${itens.length})</div><div class="atlas-rec-itens">${itens.map((i,idx)=>`<div class="atlas-rec-item"><div class="atlas-rec-item-num">${idx+1}</div><div class="atlas-rec-item-cod">${e(i.codigo_qr)}</div><div class="atlas-rec-item-desc">${e(i.nome_bem)}</div><div class="atlas-rec-qtd">Qtd. 1</div><div class="atlas-rec-item-un">UN</div></div>`).join("") || '<div class="cart-empty">Nenhum patrimônio encontrado.</div>'}</div></div>
-          <div class="atlas-rec-compactos">
-            <details class="atlas-rec-dobra" id="atlasRecHistorico"><summary>📄 Histórico da remessa ⌄</summary><div class="atlas-rec-dobra-conteudo">Saída: ${e(dataBR(remessa.enviado_em))}<br>${e(origem)} → ${e(destino)}<br>Responsável: ${e(remessa.enviado_por_nome)}</div></details>
-            <details class="atlas-rec-dobra"><summary>🧾 Documentos relacionados ⌄</summary><div class="atlas-rec-dobra-conteudo">
-              <button type="button" class="atlas-rec-link" onclick="atlasAbrirRomaneioPatrimonial(${Number(remessa.id)})">📄 Abrir romaneio</button>
-              <small>Documento de conferência da remessa. NF-e e dispensa fiscal dependem de análise do responsável autorizado.</small>
-            </div></details>
-          </div>
-        </div>
-        ${podeReceber?`<div class="atlas-rp-footer"><label class="atlas-rp-local">Localização final no destino (opcional)<input id="atlasRPLocalRecebimento" maxlength="180" placeholder="Ex.: Almoxarifado / Alojamento / Sala 2"></label><button id="atlasRPBtnReceber" class="atlas-rp-confirmar" type="button" onclick="atlasConfirmarRecebimentoRemessaPatrimonial(${Number(remessa.id)})">✓ Confirmar recebimento</button></div>`:aReceber?`<div class="atlas-rp-aviso">⚠ ${e(avisoRecebimento)}</div>`:!finalizado?`<div class="atlas-rp-aviso">⚠ Remessa em ${e(String(remessa.status).replaceAll("_"," "))}. É necessário concluir a expedição na origem antes de permitir o recebimento no destino.</div>`:""}`;
+          ${podeReceber?`<div class="atlas-rp-footer"><label class="atlas-rp-local">Localização final (opcional)<input id="atlasRPLocalRecebimento" maxlength="180" placeholder="Ex.: Almoxarifado / Sala 2"></label><button id="atlasRPBtnReceber" class="atlas-rp-confirmar" type="button" onclick="atlasConfirmarRecebimentoRemessaPatrimonial(${Number(remessa.id)})">✓ Confirmar recebimento</button></div>`:aReceber?`<div class="atlas-rp-aviso">⚠ ${e(avisoRecebimento)}</div>`:!finalizado?`<div class="atlas-rp-aviso">⚠ Remessa em ${e(String(remessa.status).replaceAll("_"," "))}. Conclua a expedição antes do recebimento.</div>`:""}
+        </div>`;
       modal.classList.add("ativo");
     }catch(erro){
       console.error("Atlas: não foi possível abrir remessa patrimonial",erro);
@@ -3666,26 +4062,27 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     const normalizar = v => atlasNorm(v);
     const nomeAtual = normalizar(u.nome || "");
     const visiveis = atlasRemessasPatrimoniais.filter(r =>
-      uid === 1 ||
+      atlasRPReceberIds.has(Number(r.id)) || atlasFiscalRemessasIds.has(Number(r.id)) || uid === 1 ||
       escopo.has(Number(r.obra_origem_id)) ||
       escopo.has(Number(r.obra_destino_id)) ||
       (nomeAtual && normalizar(r.enviado_por_nome) === nomeAtual)
     );
 
     const emTransito = r => normalizar(r.status).replaceAll(" ", "_") === "EM_TRANSITO";
-    const destino = visiveis.filter(r => emTransito(r) && operacional &&
-      Number(r.obra_destino_id) === operacional);
-    const transito = visiveis.filter(r => emTransito(r) &&
-      (uid === 1 ||
+    const destino = visiveis.filter(r => atlasPodeReceberRemessaPatrimonial(r));
+    const transito = visiveis.filter(r => emTransito(r) && !atlasPodeReceberRemessaPatrimonial(r) &&
+      (uid === 1 || Number(r.enviado_por_id)===uid ||
        (operacional && Number(r.obra_origem_id) === operacional) ||
-       (nomeAtual && normalizar(r.enviado_por_nome) === nomeAtual)) &&
-      !(uid !== 1 && operacional && Number(r.obra_destino_id) === operacional));
+       (nomeAtual && normalizar(r.enviado_por_nome) === nomeAtual)));
+    const fiscal = visiveis.filter(r => ["ANALISE_FISCAL","AGUARDANDO_NFE","AGUARDANDO_EXPEDICAO"].includes(normalizar(r.status).replaceAll(" ","_"))
+      && (atlasFiscalRemessasIds.has(Number(r.id)) || uid===1 || escopo.has(Number(r.obra_origem_id)) || Number(r.enviado_por_id)===uid));
     const historico = visiveis.filter(r =>
       ["RECEBIDA", "RECEBIDO", "RECEBIDA_DIVERGENCIA",
        "RECEBIDO_COM_DIVERGENCIA", "CANCELADA"].includes(
         normalizar(r.status).replaceAll(" ", "_")));
 
     for(const [id, remessas] of [
+      ["listaRetirada", fiscal],
       ["listaTransito", transito],
       ["listaReceber", destino],
       ["listaHistorico", historico]
@@ -3694,19 +4091,13 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       if(!el) continue;
       if(remessas.length){
         el.querySelector(".cart-empty")?.remove();
-        el.insertAdjacentHTML("beforeend", remessas.map(atlasCardRemessaPatrimonial).join(""));
+        el.insertAdjacentHTML("beforeend", remessas.map(r=>atlasCardRemessaPatrimonial(r,id)).join(""));
       }
     }
 
-    // PED e RP compartilham uma única linha do tempo, mais recentes no topo.
-    const painelHistorico=document.getElementById('listaHistorico');
-    if(painelHistorico){
-      const cards=[...painelHistorico.children].filter(el=>el.classList.contains('pedido-card'));
-      if(cards.length){
-        painelHistorico.querySelector('.cart-empty')?.remove();
-        cards.sort((a,b)=>Number(b.dataset.atlasOrdemHistorico||0)-Number(a.dataset.atlasOrdemHistorico||0));
-        cards.forEach(card=>painelHistorico.appendChild(card));
-      }
+    // Mescla a ordem cronológica de PED e RP nas três filas compartilhadas.
+    for(const id of ["listaRetirada","listaTransito","listaReceber","listaHistorico"]){
+      atlasOrdenarFila(document.getElementById(id));
     }
 
     if(atlasRemessasErro){
@@ -3974,13 +4365,15 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     if(!select) return;
     const atual = select.value;
     const opcoes = [`<option value="TODAS">${textoTodos}</option>`]
-      .concat(valores.map(v => `<option value="${String(v.valor).replace(/"/g,"&quot;")}">${v.rotulo}</option>`));
+      .concat(valores.map(v => `<option value="${esc(v.valor)}">${esc(v.rotulo)}</option>`));
     select.innerHTML = opcoes.join("");
     if(Array.from(select.options).some(o => o.value === atual)) select.value = atual;
   }
 
   function atlasAtualizarOpcoesFiltros(){
-    const lista = Array.isArray(window.itensCatalogo) ? window.itensCatalogo : [];
+    const lista = atlasCatalogoOnline && atlasCatalogoFiltros
+      ? (atlasCatalogoFiltros.obras||[]).map(id=>({obra_id:id}))
+      : (Array.isArray(window.itensCatalogo) ? window.itensCatalogo : []);
 
     const mapaObras = new Map();
     lista.forEach(item => {
@@ -3996,7 +4389,8 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       .sort((a,b)=>compararTexto(a.rotulo,b.rotulo));
     preencherSelect("filtroObraCatalogo", obrasOrdenadas, "Todas as obras");
 
-    const categorias = Array.from(new Set(lista.map(categoriaDoItem).filter(Boolean)))
+    const categorias = Array.from(new Set(atlasCatalogoOnline && atlasCatalogoFiltros
+      ? (atlasCatalogoFiltros.categorias||[]) : lista.map(categoriaDoItem).filter(Boolean)))
       .sort(compararTexto)
       .map(valor => ({
         valor,
@@ -4083,29 +4477,108 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
     if(paginacao) paginacao.style.display = estado.totalPaginas <= 1 ? "none" : "flex";
   }
 
-  window.renderizarCatalogo = function(){
-    const grid = document.getElementById("catalogoGrid");
-    if(!grid) return;
-
-    atlasAtualizarOpcoesFiltros();
-
-    estado.porPagina = Number(valorElemento("itensPorPaginaCatalogo", estado.porPagina || 30)) || 30;
-    const lista = obterListaFiltrada();
-    estado.totalPaginas = Math.max(1, Math.ceil(lista.length / estado.porPagina));
-    if(estado.pagina > estado.totalPaginas) estado.pagina = estado.totalPaginas;
-
-    const inicio = (estado.pagina - 1) * estado.porPagina;
-    const fim = Math.min(inicio + estado.porPagina, lista.length);
-    const pagina = lista.slice(inicio, fim);
-
-    if(!pagina.length){
-      grid.innerHTML = `<div class="cart-empty" style="grid-column:1/-1">Nenhum item encontrado com os filtros selecionados.</div>`;
-    }else{
-      grid.innerHTML = pagina.map(item => typeof cardItem === "function" ? cardItem(item) : "").join("");
+  let ultimaConsulta=null,ultimaChaveFiltro=null,ultimoUsuario=null,consultaAbort=null;
+  function parametrosPagina(){
+    return {p_pagina:estado.pagina,p_limite:estado.porPagina,
+      p_busca:textoSeguro(document.getElementById('buscaCatalogo')?.value).slice(0,500),
+      p_obra:valorElemento('filtroObraCatalogo','TODAS'),
+      p_categoria:valorElemento('filtroCategoriaCatalogo','TODAS'),
+      p_status:window.filtroAtual||'TODOS',p_ordem:valorElemento('ordenacaoCatalogo','RECENTES')};
+  }
+  async function inserirPagina(grid,pagina,forcarCapas){
+    const html=()=>!pagina.length
+      ? '<div class="cart-empty" style="grid-column:1/-1">Nenhum item encontrado com os filtros selecionados.</div>'
+      : pagina.map(item=>cardItem(item)).join('');
+    if(window.AtlasGaleria?.renderizarCatalogoExpedicao)
+      return window.AtlasGaleria.renderizarCatalogoExpedicao(grid,pagina,html,fotoItem,atlasCatalogoOnline,forcarCapas===true);
+    grid.innerHTML=html();
+  }
+  window.renderizarCatalogo = async function(forcarCapas=false,propagarErro=false,silenciosa=false){
+    const grid=document.getElementById('catalogoGrid');
+    if(!grid||!atlasCatalogoPronto)return;
+    estado.porPagina=Number(valorElemento('itensPorPaginaCatalogo',30))||30;
+    if(![30,50,100].includes(estado.porPagina))estado.porPagina=30;
+    if(!atlasCatalogoOnline){
+      ++atlasCatalogoVersao;consultaAbort?.abort();consultaAbort=null;ultimaConsulta=null;ultimaChaveFiltro=null;
+      atlasAtualizarOpcoesFiltros();
+      const lista=obterListaFiltrada();
+      estado.totalPaginas=Math.max(1,Math.ceil(lista.length/estado.porPagina));
+      estado.pagina=Math.min(estado.pagina,estado.totalPaginas);
+      const inicio=(estado.pagina-1)*estado.porPagina,fim=Math.min(inicio+estado.porPagina,lista.length);
+      atualizarResumo(lista.length,inicio,fim);atualizarPaginacao();
+      await inserirPagina(grid,lista.slice(inicio,fim),false);
+      atlasCatalogoCarregando=false;grid.inert=false;grid.removeAttribute('aria-busy');return;
     }
-
-    atualizarResumo(lista.length, inicio, fim);
-    atualizarPaginacao();
+    const uid=atlasUsuarioCacheExp();
+    if(!uid)return;
+    if(ultimoUsuario!==uid){ultimaConsulta=null;ultimaChaveFiltro=null;ultimoUsuario=uid;estado.pagina=1;}
+    const params=parametrosPagina(),{p_pagina,...filtros}=params;
+    const chaveFiltro=JSON.stringify(filtros);
+    if(ultimaChaveFiltro!==null&&ultimaChaveFiltro!==chaveFiltro){estado.pagina=1;params.p_pagina=1;}
+    ultimaChaveFiltro=chaveFiltro;
+    const chave=JSON.stringify(params),versao=++atlasCatalogoVersao;
+    const loginMarca=localStorage.getItem('bdr_login_cache_em');
+    const valido=()=>versao===atlasCatalogoVersao&&atlasCatalogoOnline&&atlasCatalogoPronto&&uid===atlasUsuarioCacheExp()&&
+      loginMarca===localStorage.getItem('bdr_login_cache_em')&&grid.isConnected;
+    consultaAbort?.abort();
+    const controlador=typeof AbortController==='function'?new AbortController():null;consultaAbort=controlador;
+    atlasCatalogoCarregando=true;
+    if(!silenciosa){grid.inert=true;grid.setAttribute('aria-busy','true');}
+    try{
+      let resultado;
+      // Redesenho do carrinho na página atual: não consulta novamente a base.
+      // Filtros, troca de página, atualização e retorno ao módulo consultam o servidor.
+      if(!forcarCapas&&ultimaConsulta?.chave===chave&&Date.now()-ultimaConsulta.em<5000){resultado=ultimaConsulta.resultado;}
+      else{
+        const motor=atlasExpMotorCatalogo;
+        atlasExpMotorCatalogo=null;
+        resultado=await motor?.consumirPaginaExpedicao?.(params);
+        if(!valido())return;
+        if(resultado===null || resultado===undefined){
+          let pedido=db().rpc('atlas_expedicao_catalogo_pagina',params);
+          if(controlador&&typeof pedido?.abortSignal==='function')pedido=pedido.abortSignal(controlador.signal);
+          const {data,error}=await pedido;
+          if(error)throw error;
+          resultado=data;
+        }
+      }
+      if(!valido())return;
+      if(!resultado||String(resultado.usuario_id)!==uid||!Array.isArray(resultado.itens)||resultado.itens.length>estado.porPagina||
+         !Number.isSafeInteger(Number(resultado.total_filtrado))||Number(resultado.total_filtrado)<0||
+         !Number.isSafeInteger(Number(resultado.pagina))||Number(resultado.pagina)<1||!resultado.totais||!resultado.filtros)
+        throw new Error('Resposta inválida da paginação da Expedição.');
+      if(silenciosa&&(!atlasExpedicaoModuloAtivo()||document.hidden||!atlasExpedicaoInterfaceLivre())){
+        atlasExpAtualizacaoPendente=true;return;
+      }
+      if(silenciosa&&ultimaConsulta?.chave===chave&&JSON.stringify(ultimaConsulta.resultado)===JSON.stringify(resultado)){
+        ultimaConsulta.em=Date.now();return;
+      }
+      estado.pagina=Number(resultado.pagina);
+      const total=Number(resultado.total_filtrado);
+      estado.totalPaginas=Math.max(1,Math.ceil(total/estado.porPagina));
+      atlasCatalogoTotais=resultado.totais;atlasCatalogoFiltros=resultado.filtros;
+      let pagina=resultado.itens;
+      if(window.AtlasExpedicaoImagens)pagina=window.AtlasExpedicaoImagens.aplicar(pagina);
+      itensCatalogo=pagina;window.itensCatalogo=pagina;
+      ultimaConsulta={chave:JSON.stringify({...params,p_pagina:estado.pagina}),resultado,em:Date.now()};
+      atlasAtualizarOpcoesFiltros();atualizarKPIs();
+      const inicio=(estado.pagina-1)*estado.porPagina;
+      atualizarResumo(total,inicio,Math.min(inicio+estado.porPagina,total));atualizarPaginacao();
+      await inserirPagina(grid,pagina,forcarCapas&&!silenciosa);
+      if(valido())document.getElementById('atlasExpedicaoErroCarga')?.remove();
+    }catch(e){
+      if(!valido())return;
+      if(silenciosa&&!atlasExpedicaoErroAcesso(e)){
+        if(propagarErro)throw e;
+        return;
+      }
+      ultimaConsulta=null;itensCatalogo=[];window.itensCatalogo=itensCatalogo;
+      grid.replaceChildren();atlasExpedicaoExibirErroCarga(e);
+      if(propagarErro)throw e;
+    }finally{
+      if(consultaAbort===controlador)consultaAbort=null;
+      if(valido()){atlasCatalogoCarregando=false;grid.inert=false;grid.removeAttribute('aria-busy');}
+    }
   };
 
   window.atlasAlterarFiltroCatalogo = function(){
@@ -4157,7 +4630,7 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
   };
 
   // Busca digitada sempre retorna à primeira página.
-  document.addEventListener("DOMContentLoaded", function(){
+  function instalarEventosCatalogo(){
     const busca = document.getElementById("buscaCatalogo");
     if(busca){
       busca.removeAttribute("oninput");
@@ -4176,11 +4649,10 @@ window.quantidadeItemAtlas = window.quantidadeItemAtlas || quantidadeItemAtlasGl
       btn.addEventListener("click", ()=>{ estado.pagina=1; });
     });
 
-    setTimeout(()=>{
-      atlasAtualizarOpcoesFiltros();
-      window.renderizarCatalogo();
-    },350);
-  });
+    // A primeira página é solicitada por carregarTudo após validar a sessão.
+  }
+  if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",instalarEventosCatalogo,{once:true});
+  else instalarEventosCatalogo();
 
   // Exporta para possíveis integrações futuras.
   window.atlasAtualizarOpcoesFiltrosCatalogo = atlasAtualizarOpcoesFiltros;

@@ -5,11 +5,39 @@
 */
 let obras = [];
 let patrimonios = [];
+// A listagem online é paginada; a memória operacional mantém os itens visitados/selecionados.
+let atlasPatPaginaOnline = false;
+let atlasPatConsultaVersao = 0;
+let atlasPatConsultaAbort = null;
+let atlasPatUltimoResultado = null;
+let atlasPatUltimaConsultaEm = 0;
+let atlasPatSyncEmCurso = false;
+let atlasPatSessao = null;
+let atlasPatAuthUid = null;
+let atlasPatAcessoNegado = false;
+let atlasPatValidacaoCentralFalhou = false;
+let atlasPatMotorConfirmado = null;
+function atlasPatMotorCentral(){
+  try{
+    if(window.parent!==window && window.parent.location.origin===location.origin &&
+       new URLSearchParams(location.search).get("atlas")==="1" && localStorage.getItem("bdr_login_cache_em")){
+      return window.parent.AtlasDataEngine || null;
+    }
+  }catch(_){}
+  return null;
+}
+let atlasPatAuthSub = null;
+let atlasPatCacheTimer = null;
+let atlasPatCacheEmCurso = null;
+let atlasPatOfflineCarregando = null;
+let atlasTemposPatrimonio = {};
 let bdrPatrimonioPaginaAtual = 1;
 const bdrPatrimonioPorPagina = 30;
 let bdrPatrimonioUltimaChaveFiltro = "";
 let patrimonioSelecionado = null;
 const bdrEtiquetasSelecionadas = new Set();
+let bdrSelecaoGlobalEmCurso=null;
+let bdrSelecaoGlobalFiltro=null;
 let bdrModoSelecaoEtiquetas = false;
 let manutencoesPatrimonio = [];
 let statusDestinoDepoisManutencao = null;
@@ -168,6 +196,7 @@ async function bdrSalvarPrimeiroNoTablet(tabela, payload, meta={}, contexto={}){
       ? await consulta
       : await consulta.select();
 
+    if(!error&&tabela==="patrimonio"){try{localStorage.removeItem("atlasPatCachePaginado");}catch(_){}}
     return {
       offlineFirst:false,
       sincronizado:true,
@@ -200,6 +229,7 @@ async function bdrAtualizarPrimeiroNoTablet(tabela, match, payload, meta={}){
 
     const { data, error } = await query.select();
 
+    if(!error&&tabela==="patrimonio"){try{localStorage.removeItem("atlasPatCachePaginado");}catch(_){}}
     return {
       offlineFirst:false,
       sincronizado:true,
@@ -461,7 +491,7 @@ function aplicarRegraObraLancamentoBDR(){
   }
 
   mostrarAvisoModoOffline();
-  setTimeout(atlasCompactarObraPatrimonio,0);
+  atlasCompactarObraPatrimonio();
 }
 
 function bloquearPatrimonioSemPermissaoBDR(){
@@ -599,10 +629,13 @@ function preencherFiltroObraPatrimonio(){
     filtro.innerHTML += `<option value="${o.id}">${texto}</option>`;
   });
 
-  const usuario = usuarioAtual();
-  if(usuario && !usuarioPodeVerTodasObras() && usuario.obra_id){
-    filtro.value = usuario.obra_id;
-    filtro.disabled = true;
+  // O filtro usa os vinculos confirmados, nao a antiga obra principal do cadastro.
+  const global = usuarioPodeVerTodasObras();
+  const ids = idsObrasAtuacaoUsuarioBDR();
+  filtro.disabled = !global && ids.length <= 1;
+  if(!global && ids.length === 1){
+    filtro.value = [...filtro.options].some(op => op.value === String(ids[0])) ? String(ids[0]) : "";
+    window.atlasSincronizarCombosPatrimonio?.();
     return;
   }
 
@@ -938,149 +971,96 @@ function atlasIniciarComboObras(){
 }
 
 
-// Seletor visual de destino. O select original continua sendo a fonte do ID
-// lido pelo fluxo de transferência e mantém somente os destinos autorizados.
-let atlasDestinoUI = null;
-function atlasSincronizarDestinoTransferencia(){
-  const select = document.getElementById("novaObraSelect");
-  if(!select) return;
-  if(!atlasDestinoUI){
-    const campo = document.createElement("div");
-    campo.className = "atlas-destino-combo";
-    const busca = document.createElement("input");
-    busca.type = "search";
-    busca.className = "atlas-destino-busca";
-    busca.placeholder = "Pesquisar código ou nome da obra...";
-    busca.autocomplete = "off";
-    busca.setAttribute("aria-label", "Pesquisar obra ou setor de destino");
-    busca.setAttribute("aria-expanded", "false");
-    const seta = document.createElement("button");
-    seta.type = "button";
-    seta.className = "atlas-destino-seta";
-    seta.textContent = "⌄";
-    seta.setAttribute("aria-label", "Mostrar obras de destino");
-    const lista = document.createElement("div");
-    lista.className = "atlas-destino-lista";
-    lista.setAttribute("role", "listbox");
-    lista.hidden = true;
-    campo.append(busca,seta);
-    select.insertAdjacentElement("afterend",campo);
-    document.body.appendChild(lista);
-    // A lista fica fora do modal para não ser cortada pelo overflow.
-    // Impede que os eventos de seleção cheguem aos manipuladores do modal.
-    for(const evento of ["pointerdown","mousedown","mouseup","click"]){
-      lista.addEventListener(evento, e => e.stopPropagation());
-    }
-    atlasDestinoUI = {select,campo,busca,seta,lista,aberto:false};
-
-    const fechar = () => {
-      lista.hidden = true;
-      atlasDestinoUI.aberto = false;
-      busca.setAttribute("aria-expanded","false");
-    };
-    const posicionar = () => {
-      if(!atlasDestinoUI.aberto) return;
-      const r = campo.getBoundingClientRect();
-      const margem = 8;
-      const abaixo = window.innerHeight-r.bottom-margem;
-      const acima = r.top-margem;
-      const abrirAcima = abaixo < 175 && acima > abaixo;
-      const altura = Math.max(80,Math.min(210,(abrirAcima ? acima : abaixo)-8));
-      lista.style.left = Math.max(margem,r.left)+"px";
-      lista.style.width = Math.min(r.width,window.innerWidth-2*margem)+"px";
-      lista.style.maxHeight = altura+"px";
-      lista.style.top = (abrirAcima ? Math.max(margem,r.top-altura-4) : Math.min(window.innerHeight-margem,r.bottom+4))+"px";
-    };
-    const renderizar = () => {
-      const termo = atlasNormalizarBuscaObra(busca.value);
-      lista.replaceChildren();
-      const itens = [...select.options].filter(op => op.value && (
-        !termo || atlasNormalizarBuscaObra(op.textContent).includes(termo)
-      ));
-      if(!itens.length){
-        const vazio = document.createElement("div");
-        vazio.className = "atlas-destino-vazio";
-        vazio.textContent = "Nenhuma obra encontrada";
-        lista.appendChild(vazio);
-      }
-      itens.slice(0,100).forEach(op => {
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = "atlas-destino-opcao";
-        item.setAttribute("role","option");
-        item.setAttribute("aria-selected",String(select.value===op.value));
-        item.textContent = op.textContent;
-        if(select.value===op.value) item.classList.add("selecionada");
-        item.addEventListener("pointerdown",e=>e.preventDefault());
-        item.addEventListener("click",e => {
-          e.preventDefault();
-          e.stopPropagation();
-          select.value = op.value;
-          select.dispatchEvent(new Event("change",{bubbles:true}));
-          busca.value = op.textContent;
-          fechar();
-          busca.focus();
-        });
-        lista.appendChild(item);
-      });
-      lista.hidden = false;
-      atlasDestinoUI.aberto = true;
-      busca.setAttribute("aria-expanded","true");
-      posicionar();
-    };
-    busca.addEventListener("focus",() => { if(!busca.disabled){busca.value="";renderizar();} });
-    let pesquisaPendente;
-    busca.addEventListener("input",() => {
-      clearTimeout(pesquisaPendente);
-      pesquisaPendente=setTimeout(renderizar,90);
-    });
-    busca.addEventListener("keydown", e => {
-      if(e.key==="Escape"){
-        fechar();
-        busca.value = select.selectedOptions[0]?.value ? select.selectedOptions[0].textContent : "";
-      }else if(e.key==="ArrowDown"){
-        e.preventDefault();
-        if(!atlasDestinoUI.aberto) renderizar();
-        lista.querySelector("button")?.focus();
-      }else if(e.key==="Enter" && atlasDestinoUI.aberto){
-        e.preventDefault();
-        lista.querySelector("button")?.click();
-      }
-    });
-    lista.addEventListener("keydown", e => {
-      if(e.key==="Escape") {fechar();busca.focus();}
-      if(e.key==="ArrowDown" || e.key==="ArrowUp"){
-        e.preventDefault();
-        const botoes = [...lista.querySelectorAll("button")];
-        const indice = botoes.indexOf(document.activeElement);
-        botoes[Math.max(0,Math.min(botoes.length-1,indice+(e.key==="ArrowDown"?1:-1)))]?.focus();
-      }
-    });
-    seta.addEventListener("click",() => {
-      if(atlasDestinoUI.aberto){fechar();}
-      else{busca.focus();busca.value="";renderizar();}
-    });
-    document.addEventListener("pointerdown", e => {
-      if(!campo.contains(e.target) && !lista.contains(e.target)) fechar();
-    });
-    window.addEventListener("resize",posicionar);
-    window.addEventListener("scroll",posicionar,true);
-    select.addEventListener("change",() => {
-      busca.value = select.selectedOptions[0]?.value ? select.selectedOptions[0].textContent : "";
-    });
-    atlasDestinoUI.fechar = fechar;
+// Destino de transferência: seletor nativo em telas móveis/touch e busca inline no PC.
+// O select continua sendo a única fonte do ID; nenhuma opção é criada pelo seletor visual.
+const atlasSeletoresDestino = new WeakMap();
+function atlasMontarSeletorDestino(select){
+  if(!select) return null;
+  if(atlasSeletoresDestino.has(select)){
+    const existente=atlasSeletoresDestino.get(select);
+    existente.atualizar();
+    return existente;
   }
-  const ui = atlasDestinoUI;
-  ui.fechar();
-  ui.campo.hidden = select.style.display==="none" || select.disabled;
-  ui.busca.disabled = select.disabled;
-  ui.seta.disabled = select.disabled;
-  ui.busca.value = select.selectedOptions[0]?.value ? select.selectedOptions[0].textContent : "";
-  select.classList.add("atlas-destino-select-original");
+  const campo=document.createElement("div");
+  campo.className="atlas-transfer-picker";
+  const linha=document.createElement("div");linha.className="atlas-transfer-picker-linha";
+  const busca=document.createElement("input");
+  busca.type="text";busca.id=select.id+"BuscaVisual";busca.autocomplete="off";
+  busca.placeholder="Pesquisar código ou nome da obra...";
+  busca.setAttribute("role","combobox");busca.setAttribute("aria-label","Pesquisar obra de destino");
+  busca.setAttribute("aria-autocomplete","list");busca.setAttribute("aria-expanded","false");
+  const seta=document.createElement("button");seta.type="button";seta.textContent="⌄";
+  seta.setAttribute("aria-label","Mostrar obras de destino");seta.setAttribute("aria-expanded","false");
+  const lista=document.createElement("div");lista.id=select.id+"OpcoesVisuais";lista.className="atlas-transfer-picker-opcoes";
+  lista.setAttribute("role","listbox");lista.hidden=true;busca.setAttribute("aria-controls",lista.id);seta.setAttribute("aria-controls",lista.id);
+  const resumo=document.createElement("div");resumo.className="atlas-transfer-destino-confirmado";resumo.setAttribute("aria-live","polite");resumo.hidden=true;
+  linha.append(busca,seta);campo.append(linha,lista);select.insertAdjacentElement("afterend",campo);campo.insertAdjacentElement("afterend",resumo);
+  select.classList.add("atlas-transfer-nativo");select.removeAttribute("aria-hidden");select.removeAttribute("tabindex");
+  const nome=op=>op?.title||op?.textContent?.trim()||"";
+  const selecionada=()=>[...select.options].find(op=>op.value&&op.value===select.value&&!op.disabled);
+  const fechar=()=>{lista.hidden=true;busca.setAttribute("aria-expanded","false");seta.setAttribute("aria-expanded","false");};
+  const sincronizar=(texto=true)=>{
+    const op=selecionada();
+    if(texto)busca.value=op?nome(op):"";
+    resumo.hidden=!op||select.disabled||select.style.display==="none";
+    resumo.textContent=op?"Destino selecionado: "+nome(op):"";
+  };
+  const midiaDestino=window.matchMedia("(max-width: 760px), (pointer: coarse)");
+  const atualizar=()=>{
+    const rotulo=document.querySelector(`label[for="${select.id}"],label[for="${busca.id}"]`);
+    if(rotulo)rotulo.htmlFor=midiaDestino.matches?select.id:busca.id;
+    fechar();campo.hidden=select.disabled||select.style.display==="none";
+    busca.disabled=select.disabled;seta.disabled=select.disabled;sincronizar();
+  };
+  const mostrar=(termo="")=>{
+    if(select.disabled||campo.hidden)return;
+    const filtro=atlasNormalizarBuscaObra(termo);
+    const itens=[...select.options].filter(op=>op.value&&!op.disabled&&(!filtro||atlasNormalizarBuscaObra(nome(op)).includes(filtro)));
+    lista.replaceChildren();
+    for(const op of itens){
+      const item=document.createElement("button");item.type="button";item.textContent=nome(op);
+      item.setAttribute("role","option");item.setAttribute("aria-selected",String(select.value===op.value));
+      item.addEventListener("click",()=>{
+        // Não refocar o input: evita reabrir a lista e apagar a seleção.
+        select.value=op.value;select.dispatchEvent(new Event("change",{bubbles:true}));
+      });
+      lista.append(item);
+    }
+    if(!itens.length){const vazio=document.createElement("div");vazio.className="atlas-transfer-picker-vazio";vazio.textContent="Nenhuma obra encontrada";lista.append(vazio);}
+    lista.hidden=false;busca.setAttribute("aria-expanded","true");seta.setAttribute("aria-expanded","true");
+  };
+  busca.addEventListener("focus",()=>{if(lista.hidden)mostrar(selecionada()?"":busca.value);});
+  busca.addEventListener("click",()=>{if(lista.hidden)mostrar(selecionada()?"":busca.value);});
+  busca.addEventListener("input",()=>{select.value="";sincronizar(false);mostrar(busca.value);});
+  seta.addEventListener("click",()=>{if(lista.hidden)mostrar("");else{fechar();sincronizar();}});
+  busca.addEventListener("keydown",e=>{
+    if(e.key==="Escape"&&!lista.hidden){e.preventDefault();e.stopPropagation();fechar();sincronizar();}
+    else if(e.key==="ArrowDown"){e.preventDefault();if(lista.hidden)mostrar("");lista.querySelector("button")?.focus();}
+    else if(e.key==="Enter"&&!lista.hidden){e.preventDefault();lista.querySelector("button")?.click();}
+  });
+  lista.addEventListener("keydown",e=>{
+    if(e.key==="Escape"){e.preventDefault();e.stopPropagation();fechar();sincronizar();seta.focus();}
+    else if(e.key==="ArrowDown"||e.key==="ArrowUp"){
+      e.preventDefault();const botoes=[...lista.querySelectorAll("button")];const i=botoes.indexOf(document.activeElement);
+      botoes[Math.max(0,Math.min(botoes.length-1,i+(e.key==="ArrowDown"?1:-1)))]?.focus();
+    }
+  });
+  // Sem blur com temporizador nem opções portadas para fora do modal.
+  document.addEventListener("pointerdown",e=>{if(!campo.contains(e.target)&&!lista.hidden){fechar();sincronizar();}});
+  campo.addEventListener("focusout",e=>{if(e.relatedTarget&&!campo.contains(e.relatedTarget)){fechar();sincronizar();}});
+  select.addEventListener("change",()=>{fechar();sincronizar();});
+  midiaDestino.addEventListener?.("change",atualizar);
+  const ui={atualizar,fechar};atlasSeletoresDestino.set(select,ui);atualizar();return ui;
+}
+window.atlasMontarSeletorDestino=atlasMontarSeletorDestino;
+function atlasSincronizarDestinoTransferencia(){
+  const select=document.getElementById("novaObraSelect");
+  if(!select)return;
+  atlasMontarSeletorDestino(select);
 }
 
-async function carregarObras(){
-  await atlasCarregarEscoposPatrimonio();
+async function carregarObras(onlineInicial,escopoConfirmado=false){
+  if(!escopoConfirmado)await atlasCarregarEscoposPatrimonio();
   const u=usuarioAtual();
   const owner=usuarioOwnerBDR(u);
 
@@ -1105,7 +1085,7 @@ async function carregarObras(){
   };
 
   try{
-    if(!await patrimonioOnlineReal()){
+    if(!(typeof onlineInicial === "boolean" ? onlineInicial : await patrimonioOnlineReal())){
       // Sem sessão autenticada, não inferir destinos a partir do cache administrativo.
       preencher(await BDROfflineDB.lerTabela("obras")||[]);
       mostrarAvisoModoOffline();
@@ -1114,7 +1094,13 @@ async function carregarObras(){
     const cliente=db();
     const [consultaObras, consultaDestinos]=await Promise.all([
       cliente.from("obras").select("*").eq("ativa",true).order("nome"),
-      owner ? Promise.resolve({data:[],error:null}) : cliente.rpc("atlas_obras_destino_expedicao")
+      owner ? Promise.resolve({data:[],error:null}) : (async()=>{
+        // Só no primeiro carregamento, após a confirmação remota de perfil.
+        const motor=atlasPatMotorConfirmado;
+        const dados=await motor?.consultarDestinos?.();
+        return dados!==null && dados!==undefined
+          ? {data:dados,error:null} : cliente.rpc("atlas_obras_destino_expedicao");
+      })()
     ]);
     if(consultaObras.error) throw consultaObras.error;
     // Falha na RPC não deve habilitar destinos por fallback de cache ou empresa.
@@ -1129,8 +1115,8 @@ async function carregarObras(){
       localStorage.removeItem("obraAtivaId");
       localStorage.removeItem("obraTravada");
     }
-    if(window.BDROfflineDB?.salvarTabela) await BDROfflineDB.salvarTabela("obras",todas);
     preencher(todas,consultaDestinos.error ? [] : (consultaDestinos.data||[]));
+    if(window.BDROfflineDB?.salvarTabela) void Promise.resolve().then(()=>BDROfflineDB.salvarTabela("obras",todas)).catch(e=>console.warn("Patrimônio: cache de obras indisponível.",e?.message||e));
   }catch(erro){
     console.warn("Patrimônio: usando cache de obras; destinos de transferência indisponíveis.",erro);
     preencher(await BDROfflineDB.lerTabela("obras")||[]);
@@ -1387,17 +1373,40 @@ function atlasChaveCatalogoPatrimonio(item){
 }
 
 async function atlasCarregarCatalogoGlobalPatrimonio(){
-  // `carregarPatrimonios()` já traz os registros completos e os grava no
-  // IndexedDB. O catálogo reaproveita essa mesma fonte, evitando uma segunda
-  // consulta ao Supabase e mantendo as sugestões disponíveis offline.
-  let fonte = Array.isArray(patrimonios) ? patrimonios : [];
+  // Fonte independente das obras autorizadas: apenas campos tecnicos
+  // da tabela de catalogo, nunca registros completos de outras obras.
+  const tabelaCache = 'atlas_catalogo_patrimonio';
+  let fonte = [];
+
+  if(await patrimonioOnlineReal() && db()){
+    try{
+      const tamanhoPagina = 1000;
+      for(let inicio=0; ; inicio+=tamanhoPagina){
+        const {data,error}=await db()
+          .from('atlas_catalogo_patrimonio')
+          .select('chave,nome_bem,marca,modelo,tipo_item,tipo_outro,combustivel,potencia,ncm,valor_referencia,valor_referencia_amostras')
+          .order('chave',{ascending:true})
+          .range(inicio,inicio+tamanhoPagina-1);
+        if(error) throw error;
+        const pagina=data||[];
+        fonte.push(...pagina);
+        if(pagina.length<tamanhoPagina) break;
+      }
+      if(window.BDROfflineDB?.salvarTabela){
+        await BDROfflineDB.salvarTabela(tabelaCache,fonte);
+      }
+    }catch(e){
+      console.warn('Atlas Patrimonio: catalogo tecnico online indisponivel.',e?.message||e);
+      fonte=[];
+    }
+  }
 
   if(!fonte.length && window.BDROfflineDB?.lerTabela){
     try{
-      fonte = await BDROfflineDB.lerTabela("patrimonio") || [];
+      fonte=await BDROfflineDB.lerTabela(tabelaCache)||[];
     }catch(e){
-      console.warn("Atlas Patrimônio: cache do catálogo indisponível.",e?.message||e);
-      fonte = [];
+      console.warn('Atlas Patrimonio: cache tecnico indisponivel.',e?.message||e);
+      fonte=[];
     }
   }
 
@@ -1406,10 +1415,19 @@ async function atlasCarregarCatalogoGlobalPatrimonio(){
     const nome=String(item?.nome_bem||'').trim();
     if(!nome) return;
     const registro={
-      id:item.id,
+      id:null,
+      catalogo:true,
+      chave:String(item?.chave||''),
       nome_bem:nome.toUpperCase(),
       marca:String(item?.marca||'').trim().toUpperCase(),
-      modelo:String(item?.modelo||'').trim().toUpperCase()
+      modelo:String(item?.modelo||'').trim().toUpperCase(),
+      tipo_item:String(item?.tipo_item||'').trim().toUpperCase(),
+      tipo_outro:String(item?.tipo_outro||'').trim().toUpperCase(),
+      combustivel:String(item?.combustivel||'').trim().toUpperCase(),
+      potencia:String(item?.potencia||'').trim().toUpperCase(),
+      ncm:String(item?.ncm||'').trim(),
+      valor_referencia:Number(item?.valor_referencia)||null,
+      valor_referencia_amostras:Math.max(0,Number(item?.valor_referencia_amostras)||0)
     };
     const chave=atlasChaveCatalogoPatrimonio(registro);
     if(chave && !mapa.has(chave)) mapa.set(chave,registro);
@@ -1420,20 +1438,127 @@ async function atlasCarregarCatalogoGlobalPatrimonio(){
 }
 
 function atlasCatalogoNomesPatrimonio(){
-  const locais=(window.patrimonios||patrimonios||[]).map(p=>({
+  // Os patrimonios locais complementam a busca, sem ampliar o escopo da obra.
+  // Preferir o patrimonio cadastrado na obra ativa e o registro mais recente.
+  // O catalogo global segue disponivel quando nao existe modelo local.
+  const obraAtual=String(atlasObraSelecionadaAtual()?.id || window.obraAtiva?.id || '');
+  const locais=[...(patrimonios||[])]
+    .sort((a,b)=>{
+      const aObra=obraAtual && String(a?.obra_id)===obraAtual ? 1 : 0;
+      const bObra=obraAtual && String(b?.obra_id)===obraAtual ? 1 : 0;
+      return bObra-aObra || (Number(b?.id)||0)-(Number(a?.id)||0);
+    })
+    .map(p=>({
     id:p?.id,
+    catalogo:false,
     nome_bem:String(p?.nome_bem||'').trim().toUpperCase(),
     marca:String(p?.marca||'').trim().toUpperCase(),
-    modelo:String(p?.modelo||'').trim().toUpperCase()
+    modelo:String(p?.modelo||'').trim().toUpperCase(),
+    tipo_item:String(p?.tipo_item||'').trim().toUpperCase(),
+    tipo_outro:String(p?.tipo_outro||'').trim().toUpperCase(),
+    combustivel:String(p?.combustivel||'').trim().toUpperCase(),
+    potencia:String(p?.potencia||'').trim().toUpperCase(),
+    ncm:String(p?.ncm||'').trim(),
+    valor_referencia:Number(p?.valor_bem)||null,
+    valor_referencia_amostras:1
   })).filter(p=>p.nome_bem);
 
-  const padrao=ATLAS_NOMES_PATRIMONIO_PADRAO.map(nome=>({id:null,nome_bem:nome,marca:'',modelo:''}));
+  const padrao=ATLAS_NOMES_PATRIMONIO_PADRAO.map(nome=>({
+    id:null,catalogo:false,nome_bem:nome,marca:'',modelo:''
+  }));
   const mapa=new Map();
-  [...atlasCatalogoGlobalPatrimonio,...locais,...padrao].forEach(item=>{
+  // Se ha um modelo autorizado da propria obra, ele tem precedencia
+  // sobre a ficha global sem preco. Nunca consulta ativos de obras ocultas.
+  [...locais,...atlasCatalogoGlobalPatrimonio,...padrao].forEach(item=>{
     const chave=atlasChaveCatalogoPatrimonio(item);
     if(chave && !mapa.has(chave)) mapa.set(chave,item);
   });
-  return [...mapa.values()];
+  return [...mapa.values()].sort((a,b)=>a.nome_bem.localeCompare(b.nome_bem,'pt-BR'));
+}
+
+/* Autocomplete do cadastro: uma lista ativa, na top layer do próprio módulo.
+   O fechamento depende da intenção do usuário, nunca de um timer de blur. */
+const atlasMenuSugestoes = (() => {
+  let ativo = null;
+  let quadro = 0;
+  function aberto(lista){ return ativo?.lista === lista; }
+  function fechar(lista){
+    if(!ativo || (lista && ativo.lista !== lista)) return;
+    const estado = ativo;
+    ativo = null;
+    estado.campo.setAttribute('aria-expanded','false');
+    estado.lista.classList.remove('ativo');
+    if(estado.nativo && estado.lista.matches(':popover-open')) estado.lista.hidePopover();
+    if(!estado.nativo){
+      if(estado.ancora.isConnected) estado.ancora.replaceWith(estado.lista);
+      else estado.lista.remove();
+    }
+    estado.lista.removeAttribute('style');
+  }
+  function posicionar(){
+    quadro = 0;
+    if(!ativo) return;
+    const {campo,lista,ancora} = ativo;
+    if(!campo.isConnected || !lista.isConnected || (ancora && !ancora.isConnected)) { fechar(); return; }
+    const r = campo.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const topo = vv?.offsetTop || 0;
+    const esquerda = vv?.offsetLeft || 0;
+    const largura = Math.min(document.documentElement.clientWidth, vv?.width || window.innerWidth);
+    const altura = Math.min(document.documentElement.clientHeight, vv?.height || window.innerHeight);
+    const limite = topo + altura;
+    if(!r.width || !r.height || r.bottom <= topo || r.top >= limite){ fechar(); return; }
+    const margem = 5;
+    const ideal = campo.id === 'nome_bem' ? 221 : 198;
+    const abaixo = limite - r.bottom - margem * 2;
+    const acima = r.top - topo - margem * 2;
+    const paraCima = abaixo < ideal && acima > abaixo;
+    const disponivel = Math.max(0, paraCima ? acima : abaixo);
+    if(disponivel < 24){ fechar(); return; }
+    const w = Math.min(r.width, largura - margem * 2);
+    const x = Math.max(esquerda + margem, Math.min(r.left, esquerda + largura - w - margem));
+    Object.assign(lista.style, {left:`${x}px`, width:`${w}px`, maxHeight:`${Math.min(ideal,disponivel)}px`,
+      top:paraCima?'auto':`${r.bottom+margem}px`, bottom:paraCima?`${document.documentElement.clientHeight-r.top+margem}px`:'auto'});
+  }
+  function agendar(){ if(ativo && !quadro) quadro = requestAnimationFrame(posicionar); }
+  function abrir(campo,lista){
+    if(!campo || !lista) return;
+    if(!aberto(lista)){
+      fechar();
+      const nativo = typeof lista.showPopover === 'function';
+      let ancora = null;
+      if(nativo){ lista.setAttribute('popover','manual'); }
+      else {
+        ancora = document.createComment('atlas-menu-sugestoes');
+        lista.replaceWith(ancora);
+        document.body.append(lista);
+      }
+      ativo = {campo,lista,nativo,ancora};
+      lista.classList.add('ativo');
+      campo.setAttribute('aria-expanded','true');
+      if(nativo) lista.showPopover();
+    }
+    posicionar();
+  }
+  function dentro(alvo){ return ativo && (alvo === ativo.campo || ativo.lista.contains(alvo)); }
+  document.addEventListener('pointerdown', e => { if(ativo && !dentro(e.target)) fechar(); }, true);
+  document.addEventListener('focusin', e => {
+    // O scrollbar pode retirar o foco do input; o body não é uma nova escolha.
+    if(ativo && e.target !== document.body && !dentro(e.target)) fechar();
+  }, true);
+  document.addEventListener('keydown', e => { if(ativo && e.key === 'Escape') fechar(); }, false);
+  document.addEventListener('scroll', e => { if(ativo && !ativo.lista.contains(e.target)) agendar(); }, true);
+  window.addEventListener('resize', agendar);
+  window.visualViewport?.addEventListener('resize', agendar);
+  window.visualViewport?.addEventListener('scroll', agendar);
+  window.addEventListener('pagehide', () => fechar());
+  return {abrir,fechar,aberto};
+})();
+
+function atlasAlternarSugestoesPatrimonio(){
+  const lista = document.getElementById('atlasSugestoesPatrimonio');
+  if(atlasMenuSugestoes.aberto(lista)) atlasFecharSugestoesPatrimonio();
+  else atlasAtualizarSugestoesPatrimonio();
 }
 
 function atlasAtualizarSugestoesPatrimonio(){
@@ -1445,22 +1570,40 @@ function atlasAtualizarSugestoesPatrimonio(){
   atlasIndiceSugestaoPatrimonio=-1;
   if(termo.length<2){atlasFecharSugestoesPatrimonio();return;}
 
+  // Cada palavra da busca pode estar no nome, marca ou modelo, mesmo
+  // em ordem diferente. Prioriza correspondencia exata e modelos completos.
+  const palavras=termo.split(/\s+/).filter(Boolean);
   atlasSugestoesPatrimonioAtuais=atlasCatalogoNomesPatrimonio()
-    .filter(item=>[item.nome_bem,item.marca,item.modelo]
-      .some(v=>atlasNormalizarTextoSugestao(v).includes(termo)))
-    .slice(0,10);
+    .map(item=>{
+      const nome=atlasNormalizarTextoSugestao(item.nome_bem);
+      const modelo=atlasNormalizarTextoSugestao(item.modelo);
+      const texto=[nome,item.marca,modelo].map(atlasNormalizarTextoSugestao).join(' ');
+      if(!palavras.every(palavra=>texto.includes(palavra))) return null;
+      const pontos=(nome===termo?1000:0)+(nome.startsWith(termo)?150:0)+
+        (modelo===termo?120:0)+(item.catalogo?10:0)+
+        (item.marca?5:0)+(item.modelo?8:0)+(/^\d{8}$/.test(item.ncm||'')?12:0);
+      return {item,pontos};
+    })
+    .filter(Boolean)
+    .sort((a,b)=>b.pontos-a.pontos||a.item.nome_bem.localeCompare(b.item.nome_bem,'pt-BR'))
+    .slice(0,20)
+    .map(resultado=>resultado.item);
 
   if(!atlasSugestoesPatrimonioAtuais.length){atlasFecharSugestoesPatrimonio();return;}
 
   lista.innerHTML=atlasSugestoesPatrimonioAtuais.map((item,indice)=>{
-    const detalhe=[item.marca,item.modelo].filter(Boolean).join(' • ');
-    return `<button type="button" class="atlas-sugestao" data-indice="${indice}"
-      onmousedown="event.preventDefault(); atlasEscolherSugestaoPatrimonioIndice(${indice})">
-      ${item.nome_bem}
-      <small>${detalhe||'Nome padronizado do catálogo'}</small>
+    const valorRef=Number(item.valor_referencia);
+    const resumoValor=Number.isFinite(valorRef) && valorRef>0
+      ? 'Valor ref. R$ '+valorRef.toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2})
+      : '';
+    const detalhe=[item.marca,item.modelo,item.ncm ? 'NCM '+item.ncm : '',resumoValor].filter(Boolean).join(' • ');
+    return `<button type="button" class="atlas-sugestao" role="option" data-indice="${indice}"
+      onmousedown="event.preventDefault()" onclick="atlasEscolherSugestaoPatrimonioIndice(${indice})">
+      ${atlasEscaparHTML(item.nome_bem)}
+      <small>${atlasEscaparHTML(detalhe||'Nome padronizado do catálogo')}</small>
     </button>`;
   }).join('');
-  lista.classList.add('ativo');
+  atlasMenuSugestoes.abrir(input,lista);
 }
 
 function atlasDefinirCampoSeExiste(id,valorCampo){
@@ -1475,33 +1618,114 @@ function atlasDefinirCampoSeExiste(id,valorCampo){
   el.value=String(valorCampo);
 }
 
+function atlasNormalizarModeloParaNCM(texto){
+  return atlasNormalizarTextoSugestao(texto).replace(/[^A-Z0-9]/g,'');
+}
+
+function atlasNcmDoCatalogoPatrimonio(registro){
+  // NCM so e reaproveitado quando o nome coincide exatamente e nao ha
+  // codigos fiscais conflitantes entre modelos compativeis.
+  const nome=atlasNormalizarTextoSugestao(registro?.nome_bem);
+  if(!nome) return '';
+
+  const modelo=atlasNormalizarModeloParaNCM(registro?.modelo);
+  const nomeCompacto=atlasNormalizarModeloParaNCM(registro?.nome_bem);
+  const codigos=new Set();
+  const adicionarCodigo=valor=>{
+    const codigo=String(valor||'').trim();
+    if(/^\d{8}$/.test(codigo)) codigos.add(codigo);
+  };
+
+  adicionarCodigo(registro?.ncm);
+
+  (atlasCatalogoGlobalPatrimonio||[]).forEach(item=>{
+    if(atlasNormalizarTextoSugestao(item?.nome_bem)!==nome) return;
+    const modeloCandidato=atlasNormalizarModeloParaNCM(item?.modelo);
+
+    // Modelos diferentes nao podem compartilhar NCM por suposicao.
+    if(modelo && modeloCandidato && modelo!==modeloCandidato) return;
+    // Sem modelo em um dos registros, exige que ele esteja explicito no nome.
+    if(modelo && !modeloCandidato && !nomeCompacto.includes(modelo)) return;
+    if(!modelo && modeloCandidato && !nomeCompacto.includes(modeloCandidato)) return;
+    adicionarCodigo(item?.ncm);
+  });
+
+  return codigos.size===1 ? [...codigos][0] : '';
+}
+
+function atlasCompletarNcmPeloNomePatrimonio(){
+  const campo=document.getElementById('ncm');
+  const nome=document.getElementById('nome_bem');
+  if(!campo||!nome||String(campo.value||'').trim()) return;
+
+  const ncm=atlasNcmDoCatalogoPatrimonio({
+    nome_bem:nome.value,
+    marca:document.getElementById('marca')?.value,
+    modelo:document.getElementById('modelo')?.value
+  });
+  if(ncm) campo.value=ncm;
+}
+
 async function atlasAplicarPatrimonioComoModelo(registro){
   if(!registro) return;
 
-  // Primeiro define o tipo para o Atlas criar os campos dinâmicos corretos.
   atlasDefinirCampoSeExiste('nome_bem',registro.nome_bem);
   const campoTipo=document.getElementById('tipo_item');
   if(campoTipo) campoTipo.value=String(registro.tipo_item||'');
   mostrarCampos();
 
-  // Copia somente características reutilizáveis. Identificadores individuais,
-  // obra/localização e medições atuais permanecem vazios para o novo patrimônio.
-  const campos=[
-    'tipo_outro','estado_conservacao','valor_bem',
-    'marca','modelo','cor','combustivel','potencia','ano_fabricacao','ano_modelo',
-    'especificacoes','descricao','fornecedor','departamento','responsavel',
-    'endereco_estoque','ncm'
-  ];
-  campos.forEach(id=>{
+  // Apenas caracteristicas reutilizaveis do modelo, nunca dados de uma unidade.
+  ['tipo_outro','marca','modelo','combustivel','potencia'].forEach(id=>{
     atlasDefinirCampoSeExiste(id,registro[id]);
   });
+  // Limpa o NCM anterior se o novo modelo nao tiver codigo confiavel.
+  // NF-e nunca e copiada do catalogo.
+  const campoNcm=document.getElementById('ncm');
+  if(campoNcm) campoNcm.value=atlasNcmDoCatalogoPatrimonio(registro);
 
-  // Nunca copiar dados que identificam uma unidade específica.
-  ['numero_serie','placa','renavam','chassi','codigo_antigo','quilometragem','horimetro','numero_nfe','observacao']
-    .forEach(id=>{ const el=document.getElementById(id); if(el) el.value=''; });
+  // Dados individuais e fiscais da unidade nao podem ser herdados.
+  [
+    'valor_bem','cor','ano_fabricacao','ano_modelo','descricao',
+    'fornecedor','departamento','responsavel','endereco_estoque',
+    'numero_serie','placa','renavam','chassi','codigo_antigo',
+    'quilometragem','horimetro','numero_nfe','observacao'
+  ].forEach(id=>{
+    const el=document.getElementById(id);
+    if(el) el.value='';
+  });
 
-  // Novo patrimônio começa sempre EM_USO; o status do patrimônio usado como modelo
-  // não deve ser herdado.
+  atlasFiscalCarregar();
+
+  // Recupera somente a referencia tecnica quando ela ja existe no registro.
+  // O catalogo global nao compartilha identificadores, locais nem dados financeiros.
+  // Os registros armazenam especificacoes no texto de observacao:
+  // "Observacao livre | Especificações: i5, 8 GB ...".
+  // Reaproveitar somente a parte explicitamente tecnica e autorizada.
+  const notaTecnica=String(registro.observacao||'')
+    .split(/\s+\|\s+/)
+    .map(trecho=>trecho.trim())
+    .find(trecho=>/^especificações\s*:/i.test(trecho));
+  const especificacoes=registro.especificacoes ||
+    (notaTecnica ? notaTecnica.replace(/^especificações\s*:\s*/i,'') : '');
+  atlasDefinirCampoSeExiste('especificacoes',especificacoes);
+
+  // O valor sugerido pode vir do proprio patrimonio autorizado OU de um
+  // resumo por modelo no catalogo. Nunca herda PAT, obra, serie ou NF-e.
+  const valorReferencia=Number(registro.catalogo ? registro.valor_referencia : registro.valor_bem);
+  if(Number.isFinite(valorReferencia) && valorReferencia>0){
+    atlasDefinirCampoSeExiste('valor_bem',valorReferencia);
+  }
+  if(!registro.catalogo && registro.id != null){
+    ['cor','ano_fabricacao','ano_modelo','descricao'].forEach(id=>{
+      atlasDefinirCampoSeExiste(id,registro[id]);
+    });
+  }
+
+  // Regra oficial para novo cadastro: a conservacao e sempre um valor valido.
+  // Antes este campo era apagado e o select aparecia completamente em branco.
+  const estado=document.getElementById('estado_conservacao');
+  if(estado) estado.value='BOM';
+
   const statusInicial=document.getElementById('status_inicial');
   if(statusInicial){
     statusInicial.value='EM_USO';
@@ -1509,9 +1733,6 @@ async function atlasAplicarPatrimonioComoModelo(registro){
   }
 
   window.AtlasPatrimonioLote?.resetar?.();
-
-  // O formulário já está renderizado neste ponto. O foco segue direto para o
-  // único dado individual que falta informar, sem uma segunda renderização.
   const serie=document.getElementById('numero_serie');
   if(serie && !serie.disabled && serie.offsetParent!==null){
     serie.focus();
@@ -1527,6 +1748,11 @@ async function atlasEscolherSugestaoPatrimonioIndice(indice){
   if(!item) return;
 
   atlasFecharSugestoesPatrimonio();
+
+  if(item.catalogo){
+    await atlasAplicarPatrimonioComoModelo(item);
+    return;
+  }
 
   if(!item.id){
     atlasDefinirCampoSeExiste('nome_bem',item.nome_bem);
@@ -1591,7 +1817,7 @@ function atlasEscolherSugestaoPatrimonio(nome){
 function atlasFecharSugestoesPatrimonio(){
   const lista = document.getElementById("atlasSugestoesPatrimonio");
   if(lista){
-    lista.classList.remove("ativo");
+    atlasMenuSugestoes.fechar(lista);
     lista.innerHTML = "";
   }
   atlasIndiceSugestaoPatrimonio = -1;
@@ -1599,7 +1825,11 @@ function atlasFecharSugestoesPatrimonio(){
 
 function atlasTeclaSugestaoPatrimonio(event){
   const lista = document.getElementById("atlasSugestoesPatrimonio");
-  if(!lista?.classList.contains("ativo")) return;
+  if(!lista?.classList.contains("ativo")){
+    if(event.key !== "ArrowDown") return;
+    atlasAtualizarSugestoesPatrimonio();
+    if(!lista?.classList.contains("ativo")) return;
+  }
 
   const botoes = Array.from(lista.querySelectorAll(".atlas-sugestao"));
   if(!botoes.length) return;
@@ -1649,39 +1879,27 @@ function atlasCompactarObraPatrimonio(){
 
   if(!card || !select || !u) return;
 
-  const idsLiberados = String(u.obras_liberadas || "")
-    .split(/[;,|]/)
-    .map(x=>x.trim())
-    .filter(Boolean);
-
-  const ids = new Set(idsLiberados);
-  if(u.obra_id) ids.add(String(u.obra_id));
-
-  // O seletor fica disponível quando o usuário possui mais de uma obra de atuação.
-  // Perfil/permissão não amplia o escopo além das obras marcadas no cadastro.
-  const acessoAmplo = usuarioOwnerBDR(u) || idsObrasAtuacaoUsuarioBDR().length > 1;
-
-  if(!acessoAmplo && ids.size === 1){
-    const obraId = Array.from(ids)[0];
-    const obra = (window.obras || obras || []).find(o=>String(o.id)===String(obraId));
-
-    if(obra){
-      select.value = String(obra.id);
-      select.disabled = true;
-      window.obraAtiva = obra;
-      window.obraTravada = true;
-      card.classList.add("obra-unica");
-
-      const titulo = card.querySelector("h3");
-      if(titulo) titulo.textContent = "🏗 Obra:";
-
-      if(btn) btn.style.display = "none";
-      return;
-    }
+  const ids = idsObrasAtuacaoUsuarioBDR();
+  const obra = !usuarioOwnerBDR(u) && ids.length === 1
+    ? (obras || []).find(o=>String(o.id)===String(ids[0])) : null;
+  const titulo = card.querySelector("h2, h3");
+  const seta = document.getElementById("obraComboSeta");
+  if(obra){
+    select.value = String(obra.id);
+    select.disabled = true;
+    window.obraAtiva = obra;
+    window.obraTravada = true;
+    card.classList.add("obra-unica");
+    if(titulo) titulo.textContent = "🏗 Obra de lançamento";
+    if(btn) btn.hidden = true;
+    if(seta) seta.hidden = true;
+    atlasSincronizarCampoObra();
+    return;
   }
 
   card.classList.remove("obra-unica");
-  if(btn) btn.style.display = "";
+  if(btn) btn.hidden = false;
+  if(seta) seta.hidden = false;
 }
 
 
@@ -1714,10 +1932,7 @@ function mostrarCamposLegado(){
 
   if(icone) icone.textContent = ativo ? "✓" : "○";
 
-  if(!ativo){
-    const input = document.getElementById("codigo_antigo");
-    if(input) input.value = "";
-  }
+  // Recolher apenas oculta o campo; a limpeza ocorre ao concluir o cadastro.
 }
 
 /* =========================================================
@@ -1748,13 +1963,15 @@ function atlasListaUnica(valores){
 }
 
 function atlasOpcoesAutocomplete(tipo){
+  // Marca e modelo seguem o mesmo catalogo tecnico global do nome do bem.
+  const fonte=[...(atlasCatalogoGlobalPatrimonio||[]),...(patrimonios||[])];
   if(tipo === "marca"){
-    return atlasListaUnica((patrimonios || []).map(item => item?.marca));
+    return atlasListaUnica(fonte.map(item => item?.marca));
   }
 
   const marca = atlasTextoMaiusculo(document.getElementById("marca")?.value);
   return atlasListaUnica(
-    (patrimonios || [])
+    fonte
       .filter(item => !marca || atlasTextoMaiusculo(item?.marca) === marca)
       .map(item => item?.modelo)
   );
@@ -1767,12 +1984,12 @@ function atlasEscaparHTML(texto){
 }
 
 function atlasFecharAutocomplete(tipo){
-  document.getElementById(`atlasAutocomplete${tipo === "marca" ? "Marca" : "Modelo"}`)
-    ?.classList.remove("ativo");
+  const lista = document.getElementById(`atlasAutocomplete${tipo === "marca" ? "Marca" : "Modelo"}`);
+  if(lista) atlasMenuSugestoes.fechar(lista);
   atlasAutocompleteEstado[tipo].indice = -1;
 }
 
-function atlasSelecionarAutocomplete(tipo, valorSelecionado){
+function atlasSelecionarAutocomplete(tipo, valorSelecionado, avancar = true){
   const campo = document.getElementById(tipo);
   if(!campo) return;
   campo.value = atlasTextoMaiusculo(valorSelecionado);
@@ -1782,10 +1999,18 @@ function atlasSelecionarAutocomplete(tipo, valorSelecionado){
     const modelo = document.getElementById("modelo");
     if(modelo){
       modelo.value = "";
-      modelo.focus();
-      atlasAtualizarAutocomplete("modelo");
+      if(avancar){
+        modelo.focus();
+        atlasAtualizarAutocomplete("modelo");
+      }
     }
   }
+}
+
+function atlasAlternarAutocomplete(tipo){
+  const lista = document.getElementById(`atlasAutocomplete${tipo === "marca" ? "Marca" : "Modelo"}`);
+  if(atlasMenuSugestoes.aberto(lista)) atlasFecharAutocomplete(tipo);
+  else atlasAtualizarAutocomplete(tipo);
 }
 
 function atlasAtualizarAutocomplete(tipo){
@@ -1805,12 +2030,13 @@ function atlasAtualizarAutocomplete(tipo){
     lista.innerHTML = termo
       ? `<div class="atlas-autocomplete-vazio">Use “${atlasEscaparHTML(termo)}” como novo valor.</div>`
       : "";
-    lista.classList.toggle("ativo", Boolean(termo));
+    if(termo) atlasMenuSugestoes.abrir(campo,lista);
+    else atlasFecharAutocomplete(tipo);
     return;
   }
 
   lista.innerHTML = opcoes.map((opcao,indice) => `
-    <button type="button" class="atlas-autocomplete-opcao" data-indice="${indice}"
+    <button type="button" class="atlas-autocomplete-opcao" role="option" tabindex="-1" data-indice="${indice}"
       data-valor="${atlasEscaparHTML(opcao)}">${atlasEscaparHTML(opcao)}</button>
   `).join("");
 
@@ -1819,13 +2045,28 @@ function atlasAtualizarAutocomplete(tipo){
     botao.addEventListener("click", () => atlasSelecionarAutocomplete(tipo, botao.dataset.valor));
   });
 
-  lista.classList.add("ativo");
+  atlasMenuSugestoes.abrir(campo,lista);
 }
 
 function atlasTeclaAutocomplete(evento,tipo){
+  const lista = document.getElementById(`atlasAutocomplete${tipo === "marca" ? "Marca" : "Modelo"}`);
+  // Tab navega uma única vez, pelo navegador. Só confirma opção destacada
+  // explicitamente; texto livre e Shift+Tab permanecem intactos.
+  if(evento.key === "Tab"){
+    const estado = atlasAutocompleteEstado[tipo];
+    const selecionado = !evento.shiftKey && atlasMenuSugestoes.aberto(lista) && estado.indice >= 0
+      ? estado.itens[estado.indice] : null;
+    if(selecionado) atlasSelecionarAutocomplete(tipo, selecionado, false);
+    else atlasFecharAutocomplete(tipo);
+    return;
+  }
+  if(!atlasMenuSugestoes.aberto(lista)){
+    if(evento.key !== "ArrowDown") return;
+    atlasAtualizarAutocomplete(tipo);
+    if(!atlasMenuSugestoes.aberto(lista)) return;
+  }
   const estado = atlasAutocompleteEstado[tipo];
   const itens = estado.itens || [];
-  const lista = document.getElementById(`atlasAutocomplete${tipo === "marca" ? "Marca" : "Modelo"}`);
 
   if(evento.key === "ArrowDown" && itens.length){
     evento.preventDefault();
@@ -1833,10 +2074,10 @@ function atlasTeclaAutocomplete(evento,tipo){
   }else if(evento.key === "ArrowUp" && itens.length){
     evento.preventDefault();
     estado.indice = Math.max(estado.indice - 1, 0);
-  }else if((evento.key === "Enter" || evento.key === "Tab") && lista?.classList.contains("ativo")){
+  }else if(evento.key === "Enter" && lista?.classList.contains("ativo")){
+    evento.preventDefault();
     const selecionado = itens[estado.indice >= 0 ? estado.indice : 0];
     if(selecionado){
-      if(evento.key === "Enter") evento.preventDefault();
       atlasSelecionarAutocomplete(tipo, selecionado);
     }else{
       atlasFecharAutocomplete(tipo);
@@ -1860,10 +2101,10 @@ function atlasCampoAutocomplete(tipo,placeholder){
   return `
     <div class="atlas-autocomplete-campo">
       <input id="${tipo}" autocomplete="off" placeholder="${placeholder}"
-        onfocus="atlasAtualizarAutocomplete('${tipo}')"
+        role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="atlasAutocomplete${nome}"
+        onclick="atlasAlternarAutocomplete('${tipo}')"
         oninput="atlasAtualizarAutocomplete('${tipo}')"
-        onkeydown="atlasTeclaAutocomplete(event,'${tipo}')"
-        onblur="setTimeout(() => atlasFecharAutocomplete('${tipo}'),150)">
+        onkeydown="atlasTeclaAutocomplete(event,'${tipo}')">
       <div class="atlas-autocomplete-lista" id="atlasAutocomplete${nome}" role="listbox"></div>
     </div>
   `;
@@ -1871,7 +2112,7 @@ function atlasCampoAutocomplete(tipo,placeholder){
 
 function atlasCampoSerieComLote(placeholder="Número de série"){
   return window.AtlasPatrimonioLote?.renderizarCampo(placeholder) ||
-    `<input id="numero_serie" placeholder="${placeholder}">`;
+    `<input id="numero_serie" name="atlas_identificador_individual" autocomplete="off" spellcheck="false" placeholder="${placeholder}">`;
 }
 
 function mostrarCampos(){
@@ -1881,6 +2122,8 @@ function mostrarCampos(){
   if(!div || !campoOutro) return;
 
   window.AtlasPatrimonioLote?.fechar({limparSerie:false});
+  atlasFecharAutocomplete("marca");
+  atlasFecharAutocomplete("modelo");
   div.innerHTML = "";
   campoOutro.style.display = tipo === "OUTRO" ? "grid" : "none";
 
@@ -1980,6 +2223,10 @@ function bdrResumoPatrimonioDuplicado(p){
 }
 
 async function bdrBaseDuplicidadePatrimonio(){
+  if(atlasPatPaginaOnline&&!patrimonioOffline()){
+    const dados=await atlasPatConsultarBase(false,"id,obra_id,ativo,codigo_qr,nome_bem,marca,modelo,numero_serie,codigo_antigo,placa,renavam,chassi,localizacao");
+    return [...dados,...patrimonios.filter(p=>p.__offline_pendente&&atlasPatPodeVer(p))];
+  }
   // Base local serve para alertas flexíveis (série/código antigo). Identificadores
   // fortes (placa/RENAVAM/chassi) são consultados diretamente no banco.
   try{
@@ -2038,7 +2285,8 @@ async function bdrBuscarIdentificadorFortePatrimonio(campo, valorCampo, contexto
 }
 
 async function bdrVerificarDuplicidadePatrimonio(dados,opcoes={},contexto={}){
-  const lista=await bdrBaseDuplicidadePatrimonio();
+  let lista;
+  try{lista=await bdrBaseDuplicidadePatrimonio();}catch(e){alert("Não foi possível conferir duplicidades. Tente novamente antes de salvar.");return false;}
   const bloqueios=[];
   const alertas=[];
   const tipo=String(dados.tipo_item||'').toUpperCase();
@@ -2125,9 +2373,9 @@ async function validarDuplicidadeCampoPatrimonio(campo){
 
   const tipoItem = String(valor("tipo_item") || "").toUpperCase();
   const identificadorUnico = ["placa", "renavam", "chassi"].includes(campo);
-  const lista = identificadorUnico
-    ? await bdrBuscarIdentificadorFortePatrimonio(campo,v)
-    : await bdrBaseDuplicidadePatrimonio();
+  let lista;
+  try{lista=identificadorUnico?await bdrBuscarIdentificadorFortePatrimonio(campo,v):await bdrBaseDuplicidadePatrimonio();}
+  catch(e){alert("Não foi possível conferir este identificador. Tente novamente.");return false;}
 
   const achados = (lista || []).filter(p => {
     if(!p || p.ativo === false) return false;
@@ -2170,6 +2418,171 @@ async function validarDuplicidadeCampoPatrimonio(campo){
 
 
 
+
+// Dados fiscais: catálogo de fornecedores compartilhado, sem copiar a NF-e.
+// O fornecedor é registrado no banco somente após a gravação do patrimônio.
+const atlasFiscalConsultas = new WeakMap();
+function atlasFiscalNormalizarCnpj(v){
+  return String(v || '').toUpperCase().replace(/[.\/\-\s]/g,'');
+}
+function atlasFiscalCnpjValido(v){
+  const c=atlasFiscalNormalizarCnpj(v);
+  if(!/^[A-Z0-9]{12}[0-9]{2}$/.test(c) || /^(\d)\1{13}$/.test(c)) return false;
+  const dv=(s,pesos)=>{
+    const soma=pesos.reduce((acc,p,i)=>acc+(s.charCodeAt(i)-48)*p,0);
+    const r=soma%11; return r<2?0:11-r;
+  };
+  const d1=dv(c.slice(0,12),[5,4,3,2,9,8,7,6,5,4,3,2]);
+  const d2=dv(c.slice(0,12)+d1,[6,5,4,3,2,9,8,7,6,5,4,3,2]);
+  return c.slice(-2)===String(d1)+String(d2);
+}
+function atlasFiscalFormatarCnpj(v){
+  const c=atlasFiscalNormalizarCnpj(v);
+  return /^[A-Z0-9]{12}[0-9]{2}$/.test(c) ? c.replace(/^(.{2})(.{3})(.{3})(.{4})(.{2})$/,'$1.$2.$3/$4-$5') : c;
+}
+function atlasFiscalEstado(prefixo=''){
+  const campo=document.getElementById(prefixo+'fornecedor_cnpj');
+  const nome=document.getElementById(prefixo+'fornecedor');
+  const aviso=document.getElementById(prefixo+'fornecedor_status');
+  if(!campo || !nome) return null;
+  let estado=atlasFiscalConsultas.get(campo);
+  if(!estado){
+    estado={cnpj:"",versao:0,pendente:null};atlasFiscalConsultas.set(campo,estado);
+    const atualizarAviso=()=>atlasFiscalAtualizarAvisoNome({nome,aviso});
+    nome.addEventListener('input',atualizarAviso);
+    nome.addEventListener('change',atualizarAviso);
+    for(const id of ['fornecedor_cnpj','numero_nfe','data_emissao_nfe']){
+      document.getElementById(prefixo+id)?.addEventListener('change',()=>{
+        if(document.getElementById(prefixo+'chave_nfe')?.value.trim()) atlasFiscalChaveDigitada(prefixo,true);
+      });
+    }
+  }
+  return {campo,nome,aviso,estado};
+}
+function atlasFiscalAtualizarAvisoNome(ctx){
+  if(ctx?.aviso?.textContent==='Fornecedor novo: informe o nome.'){
+    ctx.aviso.hidden=Boolean(ctx.nome.value.trim());
+  }
+}
+function atlasFiscalAviso(ctx,msg='',encontrado=false){
+  if(!ctx?.aviso) return;
+  ctx.aviso.textContent=msg;ctx.aviso.hidden=!msg;ctx.aviso.dataset.encontrado=String(encontrado);
+  atlasFiscalAtualizarAvisoNome(ctx);
+}
+function atlasFiscalCarregar(prefixo='',registro={}){
+  const ctx=atlasFiscalEstado(prefixo);if(!ctx)return;
+  ctx.estado.versao++;ctx.estado.pendente=null;
+  ctx.campo.value=atlasFiscalFormatarCnpj(registro.fornecedor_cnpj);
+  ctx.estado.cnpj=atlasFiscalNormalizarCnpj(ctx.campo.value);
+  ctx.nome.value=registro.fornecedor || '';ctx.nome.readOnly=false;
+  for(const id of ['data_emissao_nfe','chave_nfe']){
+    const campo=document.getElementById(prefixo+id);if(campo)campo.value=registro[id]||'';
+  }
+  atlasFiscalAviso(ctx);
+  atlasFiscalChaveAviso(prefixo);
+}
+function atlasFiscalCnpjDigitado(prefixo=''){
+  const ctx=atlasFiscalEstado(prefixo);if(!ctx)return Promise.resolve();
+  const {campo,nome,estado}=ctx;
+  const cnpj=atlasFiscalNormalizarCnpj(campo.value);
+  if(/^[A-Z0-9]{12}[0-9]{2}$/.test(cnpj))campo.value=atlasFiscalFormatarCnpj(cnpj);
+  if(cnpj===estado.cnpj)return estado.pendente || Promise.resolve();
+  estado.cnpj=cnpj;const versao=++estado.versao;
+  estado.pendente=null;nome.value='';nome.readOnly=false;atlasFiscalAviso(ctx);
+  if(!atlasFiscalCnpjValido(cnpj)){
+    if(cnpj.length>=14)atlasFiscalAviso(ctx,'Confira o CNPJ informado.');
+    return Promise.resolve();
+  }
+  atlasFiscalAviso(ctx,'Consultando fornecedor...');
+  const aindaAtual=()=>estado.versao===versao && atlasFiscalNormalizarCnpj(campo.value)===cnpj;
+  const tarefa=(async()=>{
+    let timer;
+    try{
+      if(navigator.onLine===false || !db())throw new Error('offline');
+      const controlador=new AbortController();
+      const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{controlador.abort();reject(new Error('timeout'));},4500);});
+      const consulta=db().from('atlas_fornecedores').select('razao_social').eq('cnpj',cnpj).abortSignal(controlador.signal).maybeSingle();
+      const {data,error}=await Promise.race([consulta,timeout]);
+      if(!aindaAtual())return;
+      if(error)throw error;
+      if(data?.razao_social){nome.value=data.razao_social;nome.readOnly=true;atlasFiscalAviso(ctx,'Fornecedor localizado.',true);}
+      else atlasFiscalAviso(ctx,'Fornecedor novo: informe o nome.');
+    }catch(e){
+      if(!aindaAtual())return;
+      // Usa somente o conjunto de patrimônios já autorizado e carregado na tela.
+      const anterior=patrimonios.find(p=>atlasFiscalNormalizarCnpj(p.fornecedor_cnpj)===cnpj && p.fornecedor);
+      if(anterior && !nome.value)nome.value=anterior.fornecedor;
+      atlasFiscalAviso(ctx,'Consulta indisponível. Confira ou informe o nome.');
+    }finally{clearTimeout(timer);if(aindaAtual())estado.pendente=null;}
+  })();
+  estado.pendente=tarefa;
+  return tarefa;
+}
+// Chave NF-e: 43 posições de dados + DV módulo 11 (NT Conjunta 2025.001).
+function atlasFiscalLerChave(v){
+  const chave=String(v || '').replace(/\s/g,'').toUpperCase();
+  if(!/^[0-9]{6}[A-Z0-9]{12}[0-9]{26}$/.test(chave)) return {erro:'A chave de acesso da NF-e deve ter 44 caracteres válidos.'};
+  const uf=chave.slice(0,2), mes=Number(chave.slice(4,6)), modelo=chave.slice(20,22);
+  if(!/^(11|12|13|14|15|16|17|21|22|23|24|25|26|27|28|29|31|32|33|35|41|42|43|50|51|52|53)$/.test(uf) || mes<1 || mes>12) return {erro:'UF ou mês de emissão inválido na chave da NF-e.'};
+  if(modelo!=='55') return {erro:'A chave não corresponde ao modelo 55 (NF-e).'};
+  let soma=0, peso=2;
+  for(let i=42;i>=0;i--){soma+=(chave.charCodeAt(i)-48)*peso;peso=peso===9?2:peso+1;}
+  const resto=soma%11, dv=resto<2?0:11-resto;
+  if(Number(chave[43])!==dv) return {erro:'Dígito verificador da chave da NF-e inválido.'};
+  const cnpj=chave.slice(6,20);
+  if(!atlasFiscalCnpjValido(cnpj)) return {erro:'O CNPJ da chave da NF-e não é válido. Este cadastro aceita fornecedor com CNPJ.'};
+  const numero=chave.slice(25,34).replace(/^0+/,'');
+  if(!numero) return {erro:'Número da NF-e inválido na chave.'};
+  return {cnpj,numero,anoMes:chave.slice(2,6)};
+}
+function atlasFiscalChaveAviso(prefixo,msg='',valido=false){
+  const aviso=document.getElementById(prefixo+'chave_nfe_status');
+  if(aviso){aviso.textContent=msg;aviso.hidden=!msg;aviso.dataset.encontrado=String(valido);}
+}
+function atlasFiscalChaveDigitada(prefixo='',finalizar=false){
+  const campo=document.getElementById(prefixo+'chave_nfe');
+  const ctx=atlasFiscalEstado(prefixo);
+  if(!campo || !ctx) return true;
+  campo.value=campo.value.replace(/\s/g,'').toUpperCase();
+  atlasFiscalChaveAviso(prefixo);
+  if(!campo.value) return true;
+  if(campo.value.length<44 && !finalizar) return false;
+  const info=atlasFiscalLerChave(campo.value);
+  const nota=document.getElementById(prefixo+'numero_nfe');
+  const data=document.getElementById(prefixo+'data_emissao_nfe');
+  let erro=info.erro;
+  if(!erro && ctx.campo.value.trim() && atlasFiscalNormalizarCnpj(ctx.campo.value)!==info.cnpj) erro='O CNPJ informado diverge do CNPJ da chave.';
+  if(!erro && nota?.value.trim() && nota.value.trim().replace(/^0+/,'')!==info.numero) erro='O número da nota informado diverge da chave.';
+  if(!erro && data?.value && (data.value.slice(2,4)+data.value.slice(5,7))!==info.anoMes) erro='O mês ou ano da data de emissão diverge da chave.';
+  if(erro){atlasFiscalChaveAviso(prefixo,erro);return false;}
+  if(!ctx.campo.value.trim()){ctx.campo.value=atlasFiscalFormatarCnpj(info.cnpj);atlasFiscalCnpjDigitado(prefixo);}
+  if(nota && !nota.value.trim()) nota.value=info.numero;
+  atlasFiscalChaveAviso(prefixo,'Chave consistente. Sem consulta à SEFAZ.',true);
+  return true;
+}
+async function atlasValidarDadosFiscais(prefixo=''){
+  const ctx=atlasFiscalEstado(prefixo);if(!ctx)return true;
+  if(!atlasFiscalChaveDigitada(prefixo,true)){
+    const chave=document.getElementById(prefixo+'chave_nfe');
+    alert(document.getElementById(prefixo+'chave_nfe_status')?.textContent || 'Confira a chave de acesso da NF-e.');chave?.focus();return false;
+  }
+  const cnpj=atlasFiscalNormalizarCnpj(ctx.campo.value);
+  if(cnpj && !atlasFiscalCnpjValido(cnpj)){alert('Informe um CNPJ válido ou deixe o campo em branco.');ctx.campo.focus();return false;}
+  await atlasFiscalCnpjDigitado(prefixo);
+  if(cnpj!==atlasFiscalNormalizarCnpj(ctx.campo.value))return false;
+  if(cnpj && !ctx.nome.value.trim()){alert('Informe o nome do fornecedor.');ctx.nome.focus();return false;}
+  if(!atlasFiscalChaveDigitada(prefixo,true))return false;
+  return true;
+}
+function atlasFiscalDados(prefixo=''){
+  return {
+    fornecedor_cnpj:atlasFiscalNormalizarCnpj(valor(prefixo+'fornecedor_cnpj')) || null,
+    data_emissao_nfe:valor(prefixo+'data_emissao_nfe') || null,
+    chave_nfe:valor(prefixo+'chave_nfe').toUpperCase() || null
+  };
+}
+function atlasFiscalEscapar(v){return String(v ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
 function atlasMascaraNCM(input){
   if(!input) return;
   input.value = String(input.value || "").replace(/\D/g, "").slice(0, 8);
@@ -2192,8 +2605,22 @@ function atlasAlternarDadosFiscais(forcarEstado){
   if(icone) icone.textContent = ativo ? "✓" : "○";
 
   if(ativo && typeof forcarEstado !== "boolean"){
-    setTimeout(() => document.getElementById("ncm")?.focus(), 120);
+    setTimeout(() => document.getElementById("fornecedor_cnpj")?.focus(), 120);
   }
+}
+
+// Som de confirmação local: independente dos avisos recebidos pelo sininho.
+function atlasTocarSomCriacaoPatrimonio(){
+  try{
+    const motor=window.AtlasAudio || (window.parent!==window ? window.parent.AtlasAudio : null);
+    if(typeof motor?.patrimonioConfirmacao==='function'){
+      void motor.patrimonioConfirmacao();
+      return true;
+    }
+  }catch(e){
+    console.warn('Atlas Patrimonio: som opcional indisponivel.',e?.message||e);
+  }
+  return false;
 }
 
 async function gerarPatrimonio(){
@@ -2236,6 +2663,9 @@ async function gerarPatrimonio(){
     if(campoValor){ campoValor.focus(); campoValor.select?.(); }
     return;
   }
+
+  if(!await atlasValidarDadosFiscais()) return;
+  if(window.__BDR_PATRIMONIO_SALVANDO__) return;
 
   // Cadastro em lote: usa os mesmos dados do formulário e altera apenas a série/código.
   if(window.AtlasPatrimonioLote?.ativo()){
@@ -2341,6 +2771,7 @@ ano_modelo: valor("ano_modelo")
     codigo_antigo: valor("codigo_antigo") || null,
     ncm: valor("ncm") || null,
     numero_nfe: valor("numero_nfe") || null,
+    ...atlasFiscalDados(),
     estado_conservacao: valor("estado_conservacao") || "BOM",
     observacao: [
       valor("observacao"),
@@ -2348,7 +2779,7 @@ ano_modelo: valor("ano_modelo")
     ].filter(Boolean).join(" | ") || null,
 
     origem_cadastro:
-      document.getElementById("checkLegado").checked
+      (document.getElementById("checkLegado").checked || !!valor("codigo_antigo"))
         ? "LEGADO"
         : "NOVO",
 usuario_cadastro:
@@ -2393,17 +2824,43 @@ usuario_cadastro:
       "\nSerá sincronizado automaticamente quando a internet voltar."
     );
   }else{
-    window.AtlasAudio?.concluido?.();
+    atlasTocarSomCriacaoPatrimonio();
     atlasAvisoPatrimonio(
       "✅ Patrimônio cadastrado",
       `Código ${codigo_qr} salvo e sincronizado com sucesso.`
     );
   }
   limparFormularioCadastro();
+  bdrMostrarPatrimonioRecemSalvo(obra.id);
   renderizarPatrimonios();
   window.__BDR_PATRIMONIO_SALVANDO__ = false;
   bdrSetGerandoPatrimonio(false);
 }
+// Mostra imediatamente o patrimonio salvo, inclusive se havia filtros ativos
+// ou a pagina estava em outro intervalo de resultados.
+function bdrMostrarPatrimonioRecemSalvo(obraId){
+  ['busca','filtroStatus','filtroTipo','filtroUsuario'].forEach(id=>{
+    const campo=document.getElementById(id);
+    if(campo) campo.value='';
+  });
+  const antigo=document.getElementById('filtroAntigo');
+  if(antigo){
+    antigo.setAttribute('aria-pressed','false');
+    antigo.classList.remove('ativo');
+  }
+  // O cadastro recém-salvo pode ser de obra que estava oculta pelo filtro de cadastrador.
+  preencherFiltroObraPatrimonio();
+  const filtroObra=document.getElementById('filtroObra');
+  if(filtroObra){
+    const obra=String(obraId||'');
+    // A lista de opcoes ja e filtrada pelas obras liberadas.
+    filtroObra.value=[...filtroObra.options].some(op=>op.value===obra)?obra:'';
+  }
+  atlasMostrarInativos=false;
+  bdrPatrimonioPaginaAtual=1;
+  bdrPatrimonioUltimaChaveFiltro='';
+}
+
 function limparFormularioCadastro(){
   document.getElementById("nome_bem").value = "";
   document.getElementById("tipo_item").value = "";
@@ -2415,6 +2872,7 @@ function limparFormularioCadastro(){
   document.getElementById("codigo_antigo").value = "";
   document.getElementById("ncm").value = "";
   document.getElementById("numero_nfe").value = "";
+  atlasFiscalCarregar();
   atlasAlternarDadosFiscais(false);
 
   const campoEstado = document.getElementById("estado_conservacao");
@@ -2432,8 +2890,8 @@ function limparFormularioCadastro(){
 /* =========================================================
    ATLAS — VISUALIZAÇÃO DE EXCLUÍDOS/INATIVOS
    ---------------------------------------------------------
-   - Somente o usuário interno ID 1 enxerga a opção no filtro.
-   - Para os demais usuários, o item apenas desaparece da lista.
+   - Inativos não são uma situação operacional do filtro comum.
+   - O usuário interno ID 1 mantém acesso pelo link de auditoria.
 ========================================================= */
 function atlasPodeVerInativos(){
   const usuario = usuarioAtual();
@@ -2442,7 +2900,7 @@ function atlasPodeVerInativos(){
 
 function atlasAtualizarBotaoInativos(){
   const opcaoStatus = document.getElementById("filtroStatusInativo");
-  if(opcaoStatus) opcaoStatus.hidden = !atlasPodeVerInativos();
+  if(opcaoStatus) opcaoStatus.hidden = true;
 }
 
 async function atlasAoAlterarFiltroStatus(){
@@ -2455,9 +2913,24 @@ async function atlasAoAlterarFiltroStatus(){
     return;
   }
 
-  atlasMostrarInativos = selecionado === "INATIVO";
+  const novoModo = selecionado === "INATIVO";
+  const mudouModo = atlasMostrarInativos !== novoModo;
+  atlasMostrarInativos = novoModo;
   bdrResetPaginaPatrimonio();
-  await carregarPatrimonios();
+  // Os registros ativos já estão na memória. Status é filtro local.
+  if(!mudouModo){
+    renderizarPatrimonios();
+    return;
+  }
+  // Somente a alternância entre ativos e excluídos exige outra consulta.
+  if(filtroStatus) filtroStatus.disabled = true;
+  bdrCancelarSelecaoEtiquetas();
+  try{
+    await carregarPatrimonios();
+  }finally{
+    if(filtroStatus) filtroStatus.disabled = false;
+    window.atlasSincronizarCombosPatrimonio?.();
+  }
 }
 
 window.atlasAoAlterarFiltroStatus = atlasAoAlterarFiltroStatus;
@@ -2592,17 +3065,45 @@ async function atlasCarregarAReceber(){
 }
 window.atlasCarregarAReceber=atlasCarregarAReceber;
 
-async function atlasAplicarTransferenciasAtivasNaLista(){
-  if(!Array.isArray(patrimonios) || !patrimonios.length || patrimonioOffline()) return;
-  const ids=patrimonios.map(p=>Number(p.id)).filter(Number.isFinite);
-  if(!ids.length) return;
+async function atlasAplicarTransferenciasAtivasNaLista(registros, exigirConferencia=false){
+  if(!Array.isArray(registros) || !registros.length) return registros;
+  if(patrimonioOffline()){if(exigirConferencia)throw Error("Conexão indisponível.");return registros;}
+  const ids=registros.map(p=>Number(p.id)).filter(Number.isFinite);
+  if(!ids.length) return registros;
   try{
-    const {data:itens,error}=await db().from("itens_retirada").select("pedido_id,patrimonio_id").in("patrimonio_id",ids);
-    if(error)throw error;
-    const pedidoIds=[...new Set((itens||[]).map(i=>i.pedido_id).filter(Boolean))];
-    if(!pedidoIds.length)return;
-    const {data:pedidos,error:erroPedidos}=await db().from("pedidos_retirada").select("id,status,obra_origem_id,obra_destino_id,obra_nome,codigo").in("id",pedidoIds).in("status",["AGUARDANDO_RETIRADA","EM_TRANSITO","AGUARDANDO_CONFERENCIA"]);
-    if(erroPedidos)throw erroPedidos;
+    // Evita uma URL gigante com milhares de IDs e o limite de 1000 linhas.
+    const consultarLotes = async (chaves, montar) => {
+      const saida=[], tamanho=600;
+      for(let i=0;i<chaves.length;i+=tamanho*4){
+        const lotes=[];
+        for(let j=i;j<Math.min(chaves.length,i+tamanho*4);j+=tamanho)lotes.push(chaves.slice(j,j+tamanho));
+        const resultados=await Promise.all(lotes.map(async lote=>{
+          const linhas=[];
+          for(let offset=0;;offset+=1000){
+            const {data,error}=await montar(lote).order("id",{ascending:true}).range(offset,offset+999);
+            if(error)throw error;linhas.push(...(data||[]));if((data||[]).length<1000)break;
+          }return linhas;
+        }));
+        resultados.forEach(r=>saida.push(...r));
+      }return saida;
+    };
+    let itens,pedidos;
+    const statusAtivos=["AGUARDANDO_RETIRADA","EM_TRANSITO","AGUARDANDO_CONFERENCIA"];
+    try{
+      // FK itens_retirada_pedido_id_fkey confirmada no banco. O servidor
+      // filtra apenas remessas ativas e somente os patrimônios autorizados.
+      const juntos=await consultarLotes(ids,lote=>db().from("itens_retirada")
+        .select("pedido_id,patrimonio_id,pedido:pedidos_retirada!itens_retirada_pedido_id_fkey!inner(id,status,obra_origem_id,obra_destino_id,obra_nome,codigo)")
+        .in("patrimonio_id",lote).in("pedido.status",statusAtivos));
+      itens=juntos;pedidos=[...new Map(juntos.filter(i=>i.pedido?.id).map(i=>[String(i.pedido.id),i.pedido])).values()];
+    }catch(_){
+      // Compatibilidade se a relação ainda não estiver no cache do PostgREST.
+      itens=await consultarLotes(ids,lote=>db().from("itens_retirada").select("pedido_id,patrimonio_id").in("patrimonio_id",lote));
+      const pedidoIds=[...new Set(itens.map(i=>i.pedido_id).filter(Boolean))];
+      if(!pedidoIds.length)return registros;
+      pedidos=await consultarLotes(pedidoIds,lote=>db().from("pedidos_retirada").select("id,status,obra_origem_id,obra_destino_id,obra_nome,codigo").in("id",lote).in("status",statusAtivos));
+    }
+    if(!pedidos.length)return registros;
     const obraIds=[...new Set((pedidos||[]).flatMap(p=>[Number(p.obra_origem_id),Number(p.obra_destino_id)]).filter(Number.isFinite))];
     let nomesObras=new Map();
     if(obraIds.length){
@@ -2612,110 +3113,219 @@ async function atlasAplicarTransferenciasAtivasNaLista(){
     const ativos=new Map((pedidos||[]).map(p=>[String(p.id),{...p,obra_origem_nome:nomesObras.get(String(p.obra_origem_id))||null,obra_destino_nome:p.obra_nome||nomesObras.get(String(p.obra_destino_id))||null}]));
     const porPat=new Map();
     (itens||[]).forEach(i=>{const pedido=ativos.get(String(i.pedido_id));if(pedido&&i.patrimonio_id)porPat.set(String(i.patrimonio_id),pedido);});
-    if(!porPat.size)return;
-    patrimonios=patrimonios.map(p=>{
+    if(!porPat.size)return registros;
+    return registros.map(p=>{
       const remessa=porPat.get(String(p.id));
       if(!remessa)return p;
       const st=String(remessa.status||"").toUpperCase();
       const statusContextual=st==="AGUARDANDO_RETIRADA"?"EM_TRANSFERENCIA":"EM_TRANSITO";
       return {...p,status:statusContextual,__atlas_remessa:remessa};
     });
-  }catch(e){console.warn("Atlas Patrimônio: não foi possível aplicar o status contextual das transferências.",e?.message||e);}
+  }catch(e){if(exigirConferencia)throw e;console.warn("Atlas Patrimônio: não foi possível aplicar o status contextual das transferências.",e?.message||e);return registros;}
 }
 
-async function carregarPatrimonios(){
-  const visualizarInativos = atlasMostrarInativos && atlasPodeVerInativos();
-
-  try{
-    const onlineReal = await patrimonioOnlineReal();
-
-    if(!onlineReal){
-      let dadosCache = await BDROfflineDB.lerTabela("patrimonio") || [];
-      const usuario = usuarioAtual();
-
-      dadosCache = dadosCache.filter(p =>
-        visualizarInativos ? p.ativo === false : p.ativo !== false
-      );
-
-      if(usuario && !usuarioPodeVerTodasObras()){
-        const permitidas = new Set(idsObrasAtuacaoUsuarioBDR());
-        dadosCache = dadosCache.filter(p => permitidas.has(String(p.obra_id)));
-      }
-
-      patrimonios = dadosCache;
-      renderizarPatrimonios();
-      mostrarAvisoModoOffline();
-      atlasAtualizarBotaoInativos();
-      return;
-    }
-
-    const usuario = usuarioAtual();
-
-
-    // Busca todos os patrimônios em páginas de 1000.
-    // Evita o teto de uma única resposta do PostgREST/Supabase.
-    const TAMANHO_PAGINA = 1000;
-    const dados = [];
-
-    for(let inicio = 0; ; inicio += TAMANHO_PAGINA){
-      const fim = inicio + TAMANHO_PAGINA - 1;
-      let query = db().from("patrimonio").select("*");
-      query = visualizarInativos
-        ? query.eq("ativo", false)
-        : query.neq("ativo", false);
-
-      if(usuario && !usuarioPodeVerTodasObras()){
-        const permitidas = idsObrasAtuacaoUsuarioBDR();
-        if(!permitidas.length) break;
-        query = query.in("obra_id", permitidas);
-      }
-
-      const { data:lote, error } = await query
-        .order("id", { ascending:false })
-        .range(inicio, fim);
-      if(error) throw error;
-
-      const pagina = lote || [];
-      dados.push(...pagina);
-      if(pagina.length < TAMANHO_PAGINA) break;
-    }
-
-    // A consulta online já é restringida por obra acima quando o usuário
-    // não possui acesso global. Não refiltrar `dados` aqui: além de
-    // redundante, `dados` é const e uma reatribuição quebra usuários
-    // restritos com "Assignment to constant variable".
-    patrimonios = dados;
-
-    // O cache mantém apenas o conjunto carregado nesta visualização.
-    if(window.BDROfflineDB?.salvarTabela && !visualizarInativos){
-      await BDROfflineDB.salvarTabela("patrimonio", patrimonios);
-    }
-
-    await atlasAplicarTransferenciasAtivasNaLista();
-    renderizarPatrimonios();
-    await atlasCarregarAReceber();
-    atlasAtualizarBotaoInativos();
-
-  }catch(e){
-    console.warn("Patrimônio: falha ao carregar patrimônios online, usando cache:", e.message || e);
-    let dadosCache = await BDROfflineDB.lerTabela("patrimonio") || [];
-    const usuario = usuarioAtual();
-
-    dadosCache = dadosCache.filter(p =>
-      visualizarInativos ? p.ativo === false : p.ativo !== false
-    );
-
-    if(usuario && !usuarioPodeVerTodasObras()){
-      const permitidas = new Set(idsObrasAtuacaoUsuarioBDR());
-      dadosCache = dadosCache.filter(p => permitidas.has(String(p.obra_id)));
-    }
-
-    patrimonios = dadosCache;
-    BDR_PATRIMONIO_ONLINE_REAL = false;
-    renderizarPatrimonios();
-    mostrarAvisoModoOffline();
-    atlasAtualizarBotaoInativos();
+// Fonte completa separada: somente cache offline ou conferência de duplicidade.
+function atlasPatEscopo(){
+  const u=usuarioAtual();
+  if(!u || !usuarioTemPermissao("PATRIMONIO_VER")) return null;
+  return {id:String(u.id), obras:usuarioPodeVerTodasObras()?null:idsObrasAtuacaoUsuarioBDR().map(String).sort()};
+}
+function atlasPatChaveEscopo(){const e=atlasPatEscopo();return e?JSON.stringify(e):"";}
+function atlasPatPodeVer(p,e=atlasPatEscopo()){
+  return !!e && (e.obras===null || e.obras.includes(String(p.obra_id)));
+}
+async function atlasPatConsultarBase(visualizarInativos=false,campos="*"){
+  const e=atlasPatEscopo(), chave=atlasPatChaveEscopo();
+  if(!e) throw Error("Sem permissão para consultar patrimônio.");
+  if(e.obras?.length===0) return [];
+  const cliente=db();
+  const tamanho=1000;
+  async function buscar(offset,contar=false){
+    let q=cliente.from("patrimonio").select(campos,contar?{count:"exact"}:{});
+    q=visualizarInativos?q.eq("ativo",false):q.neq("ativo",false);
+    if(e.obras)q=q.in("obra_id",e.obras);
+    const {data,error,count}=await q.order("id",{ascending:false}).range(offset,offset+tamanho-1);
+    if(error)throw error;
+    if(chave!==atlasPatChaveEscopo())throw Error("Escopo alterado.");
+    return {data:(data||[]).filter(p=>atlasPatPodeVer(p,e)),count};
   }
+  const primeira=await buscar(0,true), dados=[...primeira.data];
+  if(primeira.data.length===tamanho){
+    if(Number.isInteger(primeira.count)){
+      for(let i=tamanho;i<primeira.count;i+=tamanho*4){
+        const offsets=[];for(let j=i;j<Math.min(primeira.count,i+tamanho*4);j+=tamanho)offsets.push(j);
+        for(const lote of await Promise.all(offsets.map(n=>buscar(n))))dados.push(...lote.data);
+      }
+    }else for(let i=tamanho;;i+=tamanho){const lote=await buscar(i);dados.push(...lote.data);if(lote.data.length<tamanho)break;}
+  }
+  return dados;
+}
+function atlasPatMesclarMemoria(dados){
+  const e=atlasPatEscopo();
+  const mapa=new Map(patrimonios.filter(p=>atlasPatPodeVer(p,e)).map(p=>[String(p.id),p]));
+  for(const p of dados){if(atlasPatPodeVer(p,e))mapa.set(String(p.id),p);}
+  patrimonios=[...mapa.values()];
+}
+// A cópia completa do IndexedDB não participa da abertura nem da paginação.
+// Uma única marca por cache compartilhado, para não confundir escopos de usuários.
+function atlasPatAgendarCache(){
+  if(atlasPatAcessoNegado || atlasPatCacheTimer || atlasPatCacheEmCurso || patrimonioOffline() || atlasMostrarInativos || !window.BDROfflineDB?.salvarTabela)return;
+  const chave=atlasPatChaveEscopo(),sessao=atlasPatSessao;if(!chave)return;
+  try{const m=JSON.parse(localStorage.getItem("atlasPatCachePaginado")||"null");if(m?.chave===chave&&Date.now()-m.data<86400000)return;}catch(_){}
+  atlasPatCacheTimer=setTimeout(()=>{
+    atlasPatCacheTimer=null;
+    if(atlasPatAcessoNegado||patrimonioOffline()||sessao!==atlasPatSessao||chave!==atlasPatChaveEscopo()||atlasMostrarInativos||patrimonios.some(p=>p.__offline_pendente))return;
+    atlasPatCacheEmCurso=(async()=>{
+      const dados=await atlasPatConsultarBase(false);
+      if(atlasPatAcessoNegado||patrimonioOffline()||sessao!==atlasPatSessao||chave!==atlasPatChaveEscopo()||patrimonios.some(p=>p.__offline_pendente))return;
+      await BDROfflineDB.salvarTabela("patrimonio",dados);
+      try{localStorage.setItem("atlasPatCachePaginado",JSON.stringify({chave,data:Date.now()}));}catch(_){}
+    })().catch(e=>console.warn("Patrimônio: atualização da cópia offline indisponível.",e?.message||e)).finally(()=>{atlasPatCacheEmCurso=null;});
+  },8000);
+}
+function atlasPatCancelarConsulta(){
+  atlasPatConsultaVersao++;
+  atlasPatConsultaAbort?.abort();atlasPatConsultaAbort=null;
+}
+async function atlasPatCarregarOffline(){
+  if(atlasPatAcessoNegado)return;
+  if(atlasPatOfflineCarregando)return atlasPatOfflineCarregando;
+  atlasPatCancelarConsulta();atlasPatPaginaOnline=false;atlasPatUltimoResultado=null;
+  const chave=atlasPatChaveEscopo();
+  atlasPatOfflineCarregando=(async()=>{
+    const cache=await window.BDROfflineDB?.lerTabela?.("patrimonio")||[];
+    if(atlasPatAcessoNegado||chave!==atlasPatChaveEscopo())return;
+    // Preferir alterações feitas nesta sessão, inclusive pendências locais.
+    const mapa=new Map(cache.filter(p=>atlasPatPodeVer(p)).map(p=>[String(p.id),p]));
+    patrimonios.filter(p=>atlasPatPodeVer(p)).forEach(p=>mapa.set(String(p.id),p));
+    patrimonios=[...mapa.values()];
+    renderizarListaPatrimonios();mostrarAvisoModoOffline();atlasAtualizarBotaoInativos();
+  })().catch(e=>{console.warn("Patrimônio: cache offline indisponível.",e?.message||e);renderizarListaPatrimonios();}).finally(()=>{atlasPatOfflineCarregando=null;});
+  return atlasPatOfflineCarregando;
+}
+function atlasPatParametros(){
+  return {p_pagina:bdrPatrimonioPaginaAtual,p_busca:valor("busca"),p_obra:valor("filtroObra"),
+    p_status:valor("filtroStatus"),p_tipo:valor("filtroTipo"),p_cadastrador:valor("filtroUsuario"),
+    p_antigo:document.getElementById("filtroAntigo")?.getAttribute("aria-pressed")==="true",
+    p_inativos:atlasMostrarInativos&&atlasPodeVerInativos()};
+}
+async function atlasPatConsultarPagina({silenciosa=false,inicial=false}={}){
+  if(atlasPatValidacaoCentralFalhou)return;
+  const lista=document.getElementById("lista");if(!lista)return;
+  const escopo=atlasPatChaveEscopo(),sessao=atlasPatSessao;
+  if(!escopo){atlasPatCancelarConsulta();atlasPatAcessoNegado=true;patrimonios=[];lista.replaceChildren();lista.inert=false;lista.removeAttribute("aria-busy");return;}
+  const chave=bdrPatrimonioFiltroChave();
+  if(chave!==bdrPatrimonioUltimaChaveFiltro){bdrPatrimonioPaginaAtual=1;bdrPatrimonioUltimaChaveFiltro=chave;}
+  atlasPatCancelarConsulta();
+  const versao=atlasPatConsultaVersao, params=atlasPatParametros(), abort=new AbortController();atlasPatConsultaAbort=abort;
+  const atual=()=>versao===atlasPatConsultaVersao&&sessao===atlasPatSessao&&escopo===atlasPatChaveEscopo()&&chave===bdrPatrimonioFiltroChave()&&params.p_pagina===bdrPatrimonioPaginaAtual;
+  atlasPatUltimaConsultaEm=Date.now();
+  if(!silenciosa){lista.inert=true;lista.setAttribute("aria-busy","true");}
+  try{
+    let resposta=null;
+    // Só a primeira página sem filtros pode vir da preparação em memória.
+    // A validação de sessão e escopo acima continua obrigatória.
+    if(inicial&&!silenciosa&&atlasPatMotorConfirmado){
+      const motor=atlasPatMotorConfirmado;
+      atlasPatMotorConfirmado=null;
+      const autorizacao=atlasPatEscopo();
+      // Para um único vínculo, a página sem filtro de obra tem o mesmo
+      // escopo que a página da obra selecionada. O motor valida a sessão
+      // e a igualdade do escopo antes de retornar qualquer dado.
+      const paramsPreparacao=autorizacao?.obras?.length===1 &&
+        params.p_obra===autorizacao.obras[0] ? {...params,p_obra:""} : params;
+      const dados=await motor.consumirPaginaPatrimonio(paramsPreparacao,autorizacao);
+      if(!atual())return;
+      if(dados)resposta={data:dados,error:null};
+    }
+    if(!resposta){
+      let q=db().rpc("atlas_patrimonio_pagina",params);
+      if(typeof q.abortSignal==="function")q=q.abortSignal(abort.signal);
+      resposta=await q;
+    }
+    const {data,error}=resposta;
+    if(!atual())return;
+    if(error)throw error;
+    if(!data||!Array.isArray(data.itens)||!Array.isArray(data.cadastradores)||!Number.isInteger(Number(data.total))||Number(data.total)<0||data.itens.length>30||data.itens.some(p=>!atlasPatPodeVer(p)))throw Error("Resposta de paginação inválida.");
+    // Uma atualização em segundo plano nunca interrompe pesquisa, edição ou seleção.
+    if(silenciosa&&!atlasPatPodeAtualizarSilencioso(true))return;
+    const assinatura=JSON.stringify([escopo,sessao,chave,params.p_pagina,data]);
+    if(silenciosa&&atlasPatUltimoResultado===assinatura)return;
+    // Os filtros dependentes podem limpar uma seleção que deixou de existir.
+    bdrSincronizarFiltrosObraCadastrador(data.cadastradores);
+    if(chave!==bdrPatrimonioFiltroChave()){bdrPatrimonioPaginaAtual=1;return atlasPatConsultarPagina({silenciosa});}
+    const paginas=Math.max(1,Math.ceil(Number(data.total)/30));
+    if(bdrPatrimonioPaginaAtual>paginas){bdrPatrimonioPaginaAtual=paginas;return atlasPatConsultarPagina({silenciosa});}
+    atlasPatAcessoNegado=false;
+    atlasPatMesclarMemoria(data.itens);
+    renderizarListaPatrimonios(data);
+    atlasPatUltimoResultado=assinatura;
+    atlasAtualizarBotaoInativos();atlasPatAgendarCache();
+  }catch(e){
+    if(!atual()||abort.signal.aborted)return;
+    if(patrimonioErroInternet(e)||navigator.onLine===false){BDR_PATRIMONIO_ONLINE_REAL=false;window.BDR_PATRIMONIO_ONLINE_REAL=false;await atlasPatCarregarOffline();return;}
+    // Erro transitório em segundo plano não apaga uma lista válida; recusa de acesso continua bloqueando.
+    if(silenciosa&&String(e?.code)!=="42501"&&Number(e?.status)!==401&&Number(e?.status)!==403&&!["PGRST301","PGRST302"].includes(String(e?.code))){console.warn("Patrimônio: atualização em segundo plano indisponível.",e?.message||e);return;}
+    atlasPatUltimoResultado=null;
+    // Nunca contornar uma recusa de permissão da RPC por uma consulta ampla.
+    console.warn("Patrimônio: consulta paginada indisponível.",e?.message||e);
+    lista.innerHTML='<p>Não foi possível consultar os patrimônios. <button type="button" onclick="renderizarPatrimonios()">Tentar novamente</button></p>';
+    if(String(e?.code)==="42501"){atlasPatAcessoNegado=true;patrimonios=[];bdrCancelarSelecaoEtiquetas();}
+  }finally{
+    if(versao===atlasPatConsultaVersao){atlasPatConsultaAbort=null;lista.inert=false;lista.removeAttribute("aria-busy");}
+  }
+}
+async function carregarPatrimonios(onlineInicial,opcoes={}){
+  if(atlasPatValidacaoCentralFalhou)return;
+  const inicio=performance.now();
+  const onlineReal=typeof onlineInicial==="boolean"?onlineInicial:await patrimonioOnlineReal();
+  await (opcoes.antesRenderizar||Promise.resolve());
+  if(!onlineReal||patrimonioOffline())return atlasPatCarregarOffline();
+  if(atlasPatOfflineCarregando)await atlasPatOfflineCarregando;
+  const sessao=await db().auth?.getSession?.();
+  const uid=sessao?.data?.session?.user?.id;
+  if(atlasPatMotorConfirmado && (!uid || !sessao?.data?.session?.access_token || sessao?.error ||
+      String(uid).toLowerCase()!==String(usuarioAtual()?.auth_user_id||"").toLowerCase())){
+    atlasPatMotorConfirmado=null;atlasPatValidacaoCentralFalhou=true;atlasPatAcessoNegado=true;
+    atlasPatCancelarConsulta();patrimonios=[];
+    const lista=document.getElementById("lista");
+    if(lista)lista.textContent="Sessão alterada. Recarregue a página para continuar.";
+    return;
+  }
+  const chave=atlasPatChaveEscopo();
+  if(!chave){atlasPatCancelarConsulta();atlasPatAcessoNegado=true;patrimonios=[];document.getElementById("lista")?.replaceChildren();return;}
+  const identidade=JSON.stringify([uid||"legado",chave]);
+  if(atlasPatSessao&&atlasPatSessao!==identidade){atlasPatCancelarConsulta();patrimonios=[];bdrCancelarSelecaoEtiquetas();}
+  atlasPatSessao=identidade;
+  atlasPatAuthUid=uid||null;
+  if(!atlasPatAuthSub&&db().auth?.onAuthStateChange){
+    atlasPatAuthSub=db().auth.onAuthStateChange((evento,sessaoAtual)=>{
+      const novo=sessaoAtual?.user?.id||null;
+      if(evento!=="SIGNED_OUT"&&novo===atlasPatAuthUid)return;
+      atlasPatAuthUid=novo;atlasPatSessao=null;atlasPatAcessoNegado=true;atlasPatCancelarConsulta();atlasPatPaginaOnline=false;
+      clearTimeout(atlasPatCacheTimer);atlasPatCacheTimer=null;patrimonios=[];patrimonioSelecionado=null;
+      const lista=document.getElementById("lista");if(lista){lista.replaceChildren();lista.inert=false;lista.removeAttribute("aria-busy");}
+      bdrCancelarSelecaoEtiquetas();
+      const modal=document.getElementById("modalBg");if(modal)modal.style.display="none";
+    }).data?.subscription;
+  }
+  if(!uid){
+    if(atlasPatAcessoNegado)return;
+    if(sessao?.error){console.warn("Patrimônio: sessão indisponível.",sessao.error);return;}
+    // Compatibilidade com o login legado já existente. Não contorna recusa de RPC autenticada.
+    atlasPatCancelarConsulta();atlasPatPaginaOnline=false;
+    try{
+      const dados=await atlasPatConsultarBase(atlasMostrarInativos&&atlasPodeVerInativos());
+      if(chave!==atlasPatChaveEscopo())return;
+      patrimonios=await atlasAplicarTransferenciasAtivasNaLista(dados);
+      renderizarListaPatrimonios();atlasPatAgendarCache();
+    }catch(e){if(patrimonioErroInternet(e))return atlasPatCarregarOffline();console.warn("Patrimônio: consulta legada indisponível.",e?.message||e);}
+  }else{
+    atlasPatPaginaOnline=true;
+    if(!opcoes.silenciosa||atlasPatPodeAtualizarSilencioso(false,true))await atlasPatConsultarPagina({silenciosa:opcoes.silenciosa===true,inicial:opcoes.inicial===true});
+  }
+  if(opcoes.inicial)atlasTemposPatrimonio.lista_pronta_ms=Math.round(performance.now()-inicio);
+  void atlasCarregarAReceber();
 }
 
 
@@ -2760,6 +3370,9 @@ function textoBuscaPatrimonio(p){
     ${p.origem_cadastro || ""}
     ${p.valor_bem || ""}
     ${p.numero_nfe || ""}
+    ${p.fornecedor_cnpj || ""}
+    ${p.fornecedor || ""}
+    ${p.chave_nfe || ""}
     ${p.ncm || ""}
   `;
 }
@@ -2778,6 +3391,9 @@ function bdrCamposPesquisaPatrimonio(p){
     {rotulo:"Placa", peso:70, valor:p.placa},
     {rotulo:"Chassi", peso:70, valor:p.chassi || p.numero_chassi},
     {rotulo:"NF-e", peso:65, valor:p.numero_nfe},
+    {rotulo:"CNPJ do fornecedor", peso:85, valor:p.fornecedor_cnpj},
+    {rotulo:"Fornecedor", peso:70, valor:p.fornecedor},
+    {rotulo:"Chave NF-e", peso:90, valor:p.chave_nfe},
     {rotulo:"NCM", peso:60, valor:p.ncm},
     {rotulo:"Marca", peso:55, valor:p.marca},
     {rotulo:"Modelo", peso:55, valor:p.modelo},
@@ -2824,11 +3440,10 @@ function bdrAlternarFiltroAntigo(botao){
 }
 
 
-function bdrNomeCadastradorPatrimonio(nome){
+function bdrNomeCadastradorPatrimonio(nome, atual=usuarioAtual()){
   const bruto = String(nome || "").trim();
   if(!bruto) return "";
 
-  const atual = usuarioAtual();
   const nomeAtual = String(atual?.nome || "").trim();
 
   // Compatibilidade com cadastros históricos gravados apenas com o primeiro nome.
@@ -2842,23 +3457,67 @@ function bdrNomeCadastradorPatrimonio(nome){
   return bruto;
 }
 
-function bdrPreencherFiltroUsuariosPatrimonio(){
-  const filtro = document.getElementById("filtroUsuario");
-  if(!filtro) return;
-
-  const valorAtual = filtro.value;
-  const nomes = [...new Set((patrimonios || [])
-    .map(p => bdrNomeCadastradorPatrimonio(p.usuario_cadastro))
-    .filter(Boolean))]
-    .sort((a,b) => a.localeCompare(b, "pt-BR", {sensitivity:"base"}));
-
-  filtro.replaceChildren(new Option("Todos os cadastradores", ""));
-
-  nomes.forEach(nome => filtro.add(new Option(nome, nome)));
-
-  if(nomes.includes(valorAtual)) filtro.value = valorAtual;
+// Atualiza opções somente quando mudam, evitando reconstruir os combos a cada tecla.
+function bdrAplicarOpcoesFiltroPatrimonio(select, opcoes, selecionado){
+  if(!select)return;
+  const iguais=select.options.length===opcoes.length &&
+    opcoes.every((o,i)=>select.options[i].value===o[0]&&select.options[i].textContent===o[1]);
+  if(!iguais)select.replaceChildren(...opcoes.map(([valor,rotulo])=>new Option(rotulo,valor)));
+  const novo=opcoes.some(o=>o[0]===selecionado)?selecionado:"";
+  if(select.value!==novo)select.value=novo;
 }
 
+function bdrPatrimonioAtivoNoFiltro(p){
+  return atlasMostrarInativos ? (atlasPodeVerInativos() && p.ativo===false) :
+    (p.ativo!==false && String(p.status||"").trim().toUpperCase()!=="INATIVO");
+}
+
+function bdrSincronizarFiltrosObraCadastrador(cadastradores=null){
+  const campoObra=document.getElementById("filtroObra");
+  const campoUsuario=document.getElementById("filtroUsuario");
+  const usuario=usuarioAtual();
+  const nomesPorObra=new Map(), obrasPorNome=new Map(), nomes=new Set();
+  const permitidas=new Set((obras||[]).map(o=>String(o.id)));
+  for(const p of cadastradores??patrimonios??[]){
+    if(cadastradores===null&&!bdrPatrimonioAtivoNoFiltro(p))continue;
+    const id=String(p.obra_id||"");
+    if(!permitidas.has(id))continue;
+    const nome=cadastradores===null?bdrNomeCadastradorPatrimonio(p.usuario_cadastro,usuario):String(p.cadastrador||"");
+    if(!nome)continue;
+    nomes.add(nome);
+    if(!nomesPorObra.has(id))nomesPorObra.set(id,new Set());
+    nomesPorObra.get(id).add(nome);
+    if(!obrasPorNome.has(nome))obrasPorNome.set(nome,new Set());
+    obrasPorNome.get(nome).add(id);
+  }
+  const obraAtual=String(campoObra?.value||"");
+  const usuarioAtualFiltro=String(campoUsuario?.value||"");
+  const nomesDisponiveis=obraAtual?(nomesPorObra.get(obraAtual)||new Set()):nomes;
+  // Obra tem prioridade: se o cadastrador anterior não existir nela, limpa só esse filtro.
+  const autor=nomesDisponiveis.has(usuarioAtualFiltro)?usuarioAtualFiltro:"";
+  const listaNomes=[...nomesDisponiveis].sort((a,b)=>a.localeCompare(b,"pt-BR",{sensitivity:"base"}));
+  bdrAplicarOpcoesFiltroPatrimonio(campoUsuario,[["","Todos os cadastradores"],...listaNomes.map(n=>[n,n])],autor);
+  // Sem obra específica, o cadastrador limita as obras em que ele tem patrimônio.
+  // Se há obra selecionada, mantém as outras opções compatíveis com o cadastrador.
+  const idsAutor=autor?obrasPorNome.get(autor):null;
+  const opcoesObras=(obras||[]).filter(o=>!idsAutor||idsAutor.has(String(o.id))).map(o=>[String(o.id),String(o.codigo_obra||"-")+" - "+String(o.nome||"-")]);
+  if(campoObra&&!campoObra.disabled){
+    bdrAplicarOpcoesFiltroPatrimonio(campoObra,[["","Todas as obras/setores"],...opcoesObras],obraAtual);
+  }
+  window.atlasSincronizarCombosPatrimonio?.();
+  return usuario;
+}
+
+let bdrBuscaPatrimonioTimer=null;
+function bdrAgendarBuscaPatrimonio(){
+  if(atlasPatPaginaOnline)atlasPatCancelarConsulta();
+  clearTimeout(bdrBuscaPatrimonioTimer);
+  bdrBuscaPatrimonioTimer=setTimeout(()=>{
+    bdrBuscaPatrimonioTimer=null;
+    bdrResetPaginaPatrimonio();
+    renderizarPatrimonios();
+  },100);
+}
 
 function bdrPatrimonioFiltroChave(){
   return [
@@ -2887,7 +3546,16 @@ function bdrPatrimonioProximaPagina(totalPaginas){
 }
 
 function renderizarPatrimonios(){
-
+  clearTimeout(bdrBuscaPatrimonioTimer);bdrBuscaPatrimonioTimer=null;
+  if(atlasPatPaginaOnline){
+    if(patrimonioOffline())return atlasPatCarregarOffline();
+    return atlasPatConsultarPagina();
+  }
+  return renderizarListaPatrimonios();
+}
+function renderizarListaPatrimonios(resultado=null){
+  const lista=document.getElementById("lista");if(!lista)return;
+  const usuarioFiltro=resultado?usuarioAtual():bdrSincronizarFiltrosObraCadastrador();
   const buscaOriginal = valor("busca");
   const busca = normalizarBuscaPatrimonio(buscaOriginal);
   const filtroStatus = valor("filtroStatus");
@@ -2896,55 +3564,69 @@ function renderizarPatrimonios(){
   const filtroUsuario = valor("filtroUsuario");
   const filtroAntigo = document.getElementById("filtroAntigo")?.getAttribute("aria-pressed") === "true";
 
-  bdrPreencherFiltroUsuariosPatrimonio();
-
   const chaveFiltro = bdrPatrimonioFiltroChave();
   if(chaveFiltro !== bdrPatrimonioUltimaChaveFiltro){
     bdrPatrimonioPaginaAtual = 1;
     bdrPatrimonioUltimaChaveFiltro = chaveFiltro;
   }
 
-  const lista = document.getElementById("lista");
-  lista.innerHTML = "";
-
-  const filtrados = patrimonios.filter(p => {
-    const estadoAtivoCorreto = atlasMostrarInativos ? p.ativo === false : p.ativo !== false;
-    return estadoAtivoCorreto &&
+  const correspondencias = new Map();
+  const filtrados = resultado?resultado.itens:patrimonios.filter(p => {
+    if(!(atlasPatPodeVer(p) && bdrPatrimonioAtivoNoFiltro(p) &&
       (!filtroObra || String(p.obra_id || "") === String(filtroObra)) &&
-      (!filtroStatus || p.status === filtroStatus) &&
+      (!filtroStatus || (p.__atlas_rp_status||p.status) === filtroStatus || (filtroStatus==="RESERVADO" && p.status==="RESERVADO")) &&
       (!filtroTipo || p.tipo_item === filtroTipo) &&
-      (!filtroUsuario || bdrNomeCadastradorPatrimonio(p.usuario_cadastro) === filtroUsuario) &&
-      (!filtroAntigo || String(p.codigo_antigo || "").trim() !== "") &&
-      (!busca || bdrRelevanciaBuscaPatrimonio(p, buscaOriginal) !== null);
+      (!filtroUsuario || bdrNomeCadastradorPatrimonio(p.usuario_cadastro,usuarioFiltro) === filtroUsuario) &&
+      (!filtroAntigo || String(p.codigo_antigo || "").trim() !== "")))return false;
+    if(!busca)return true;
+    const relevancia=bdrRelevanciaBuscaPatrimonio(p,buscaOriginal);
+    if(!relevancia)return false;
+    correspondencias.set(p,relevancia);
+    return true;
   });
 
-  // Ordenar antes de paginar: resultados pelo nome vêm antes dos encontrados pela obra.
-  const correspondencias = new Map();
-  if(busca){
-    filtrados.forEach(p=>correspondencias.set(p,bdrRelevanciaBuscaPatrimonio(p,buscaOriginal)));
-    filtrados.sort((a,b)=>(correspondencias.get(b)?.pontos||0)-(correspondencias.get(a)?.pontos||0));
+  // Listagem padrão: data de cadastro mais recente primeiro, em todas as obras.
+  // Nunca usar sequencial/código PAT como indicador de quando foi cadastrado.
+  // Caso a data não exista, usa created_at; em empates, o maior ID vem primeiro.
+  const datas=new Map(filtrados.map(p=>[p,Date.parse(String(p.data_cadastro||p.created_at||"").replace(" ","T"))||0]));
+  const maisRecentesPrimeiro = (a,b)=>
+    datas.get(b)-datas.get(a)||(Number(b.id)||0)-(Number(a.id)||0);
+
+  if(resultado){
+    for(const p of filtrados)if(p.__atlas_busca_rotulo)correspondencias.set(p,{rotulo:p.__atlas_busca_rotulo});
+  }else if(busca){
+    // Em pesquisas, preservar a relevância já calculada e desempatar pela data.
+    filtrados.sort((a,b)=>
+      (correspondencias.get(b)?.pontos||0) - (correspondencias.get(a)?.pontos||0) ||
+      maisRecentesPrimeiro(a,b)
+    );
+  }else{
+    filtrados.sort(maisRecentesPrimeiro);
   }
 
-  const total = filtrados.length;
+  window.AtlasStatusLote?.definirFiltrados(filtrados);
+  const total = resultado?Number(resultado.total):filtrados.length;
   const porPagina = bdrPatrimonioPorPagina;
   const totalPaginas = Math.max(1, Math.ceil(total / porPagina));
   if(bdrPatrimonioPaginaAtual > totalPaginas) bdrPatrimonioPaginaAtual = totalPaginas;
 
   const inicio = (bdrPatrimonioPaginaAtual - 1) * porPagina;
   const fim = Math.min(inicio + porPagina, total);
-  const pagina = filtrados.slice(inicio, fim);
+  const pagina = resultado?filtrados:filtrados.slice(inicio, fim);
 
   if(total === 0){
+    lista.inert=false;lista.removeAttribute("aria-busy");
     lista.innerHTML = `
       <p>Nenhum patrimônio encontrado.</p>
-      ${buscaOriginal ? `<p style="color:#6b7280;font-size:12px;">Busca feita por: <b>${buscaOriginal}</b></p>` : ""}
+      ${buscaOriginal ? `<p style="color:#6b7280;font-size:12px;">Busca feita por: <b>${atlasEscaparHtml(buscaOriginal)}</b></p>` : ""}
     `;
+    bdrAtualizarContadorEtiquetas();
     return;
   }
 
-  lista.innerHTML = `
+  let htmlLista = `
     <div class="lista-header">
-      <div class="bdr-check-etiqueta"><input type="checkbox" aria-label="Selecionar itens desta página" title="Selecionar itens desta página" onchange="bdrSelecionarPaginaEtiquetas(this.checked)"></div>
+      <div class="bdr-check-etiqueta"><input type="checkbox" aria-label="Selecionar todos os patrimônios filtrados" title="Selecionar todos os patrimônios filtrados, incluindo outras páginas" onchange="bdrSelecionarPaginaEtiquetas(this.checked)"></div>
       <div>Código</div>
       <div>Patrimônio</div>
       <div>Obra / Setor</div>
@@ -2956,7 +3638,12 @@ function renderizarPatrimonios(){
 
   pagina.forEach(p => {
 
-    const statusClasse = String(p.status || "")
+    const statusExibido=p.__atlas_rp_status||p.status||"SEM STATUS";
+    const rotuloStatus=({"ESTOQUE":"ESTOQUE","EM_USO":"EM USO","ANALISE_FISCAL":"ANÁLISE FISCAL","AGUARDANDO_NFE":"AGUARDANDO NF-E","AGUARDANDO_EXPEDICAO":"LIBERADO","EM_TRANSITO":"EM TRÂNSITO","MANUTENCAO":"MANUTENÇÃO","BAIXADO":"BAIXADO","RESERVADO":"RESERVADO"})[statusExibido]||String(statusExibido).replace(/_/g," ").toUpperCase();
+    // Mesmo padrão de tipografia e cores em desktop e celular.
+    const etapaCor=({"ESTOQUE":"#15803d","EM_USO":"#2563eb","ANALISE_FISCAL":"#b45309","AGUARDANDO_NFE":"#a21caf","AGUARDANDO_EXPEDICAO":"#be185d","EM_TRANSITO":"#c2410c","MANUTENCAO":"#927000","BAIXADO":"#dc2626","RESERVADO":"#64748b"})[statusExibido];
+    const etapaEstilo=etapaCor?' style="display:inline-flex!important;align-items:center!important;justify-content:center!important;box-sizing:border-box!important;visibility:visible!important;opacity:1!important;font-family:inherit!important;font-size:9px!important;font-weight:700!important;line-height:1.15!important;letter-spacing:0!important;text-transform:uppercase!important;min-height:20px!important;height:auto!important;padding:4px 9px!important;border:1px solid transparent!important;border-radius:999px!important;white-space:normal!important;text-align:center!important;box-shadow:none!important;color:#fff!important;background:'+etapaCor+'!important;"':'';
+    const statusClasse = String(statusExibido)
       .replaceAll(" ", "-")
       .replaceAll("_", "-")
       .replaceAll("Ç", "C")
@@ -2975,7 +3662,7 @@ function renderizarPatrimonios(){
       encontradoPor
     ].filter(Boolean).join(" | ");
 
-    lista.innerHTML += `
+    htmlLista += `
       <div class="linha-patrimonio" onclick="bdrCliqueLinhaPatrimonio(event,'${p.id}','${p.codigo_qr || ''}')">
 
         <div class="bdr-check-etiqueta" onclick="event.stopPropagation()">
@@ -3003,21 +3690,24 @@ function renderizarPatrimonios(){
           ${formatarMoeda(p.valor_bem)}
         </div>
 
-        <div class="pat-status status-${statusClasse}">
-          ${String(p.status || "SEM STATUS").replace(/_/g, " ")}
+        <div class="pat-status status-${statusClasse}"${etapaEstilo}>
+          ${atlasEscaparHtml(rotuloStatus)}
         </div>
 
       </div>
     `;
   });
 
-  lista.innerHTML += `
+  htmlLista += `
     <div class="bdr-paginacao">
       <button type="button" onclick="bdrPatrimonioPaginaAnterior()" ${bdrPatrimonioPaginaAtual <= 1 ? "disabled" : ""}>◀ Anterior</button>
-      <span class="pagina-info">Página ${bdrPatrimonioPaginaAtual} de ${totalPaginas}</span>
+      <span class="pagina-info">Página ${bdrPatrimonioPaginaAtual} de ${totalPaginas}${resultado?` · ${total.toLocaleString("pt-BR")} registros`:""}</span>
       <button type="button" onclick="bdrPatrimonioProximaPagina(${totalPaginas})" ${bdrPatrimonioPaginaAtual >= totalPaginas ? "disabled" : ""}>Próxima ▶</button>
     </div>
   `;
+  lista.inert=false;lista.removeAttribute("aria-busy");
+  lista.innerHTML=htmlLista;
+  void window.AtlasGaleria?.anteciparCapas(pagina.map(p=>p.id));
   bdrAtualizarContadorEtiquetas();
 }
 
@@ -3042,20 +3732,101 @@ function bdrCliqueLinhaPatrimonio(event,id,codigo){
 
 
 function bdrAlternarSelecaoEtiqueta(codigo, marcado){
+  if(bdrSelecaoGlobalEmCurso){document.querySelectorAll(".bdr-etiqueta-check").forEach(c=>c.checked=bdrEtiquetasSelecionadas.has(String(c.dataset.codigo||"").trim()));return;}
   codigo = String(codigo || "").trim();
   if(!codigo) return;
   if(marcado) bdrEtiquetasSelecionadas.add(codigo); else bdrEtiquetasSelecionadas.delete(codigo);
   bdrAtualizarContadorEtiquetas();
 }
 
-function bdrSelecionarPaginaEtiquetas(marcado){
+// A paginação é exclusivamente visual. A seleção global usa a mesma RPC,
+ // os mesmos filtros e o mesmo escopo autorizado da listagem.
+async function atlasPatTodosFiltrados(vigente){
+  if(patrimonioOffline()||!atlasPatPaginaOnline||atlasPatAcessoNegado)throw Error("Conecte-se e atualize a listagem para selecionar todas as páginas.");
+  const params=atlasPatParametros(),escopo=atlasPatChaveEscopo(),sessao=atlasPatSessao,filtro=bdrPatrimonioFiltroChave();
+  if(!escopo)throw Error("Sem acesso à listagem.");
+  const atual=()=>vigente()&&escopo===atlasPatChaveEscopo()&&sessao===atlasPatSessao&&filtro===bdrPatrimonioFiltroChave()&&!atlasPatAcessoNegado&&!patrimonioOffline();
+  if(!atual())throw Error("Filtros ou sessão alterados. Selecione novamente.");
+  // Página -1 usa a seleção integral em formato compacto. Página zero
+  // continua disponível para as versões anteriores do Atlas.
+  const {data,error}=await db().rpc("atlas_patrimonio_pagina",{...params,p_pagina:-1});
+  if(error)throw error;
+  if(!atual())throw Error("Filtros ou sessão alterados. Selecione novamente.");
+  if(!data||data.formato!=="colunas_v1"||!Array.isArray(data.colunas)||!Array.isArray(data.linhas)||!Number.isSafeInteger(Number(data.total))||Number(data.total)<0)throw Error("Resposta de seleção inválida. Atualize o Atlas.");
+  const colunas=data.colunas;
+  if(colunas.some(c=>typeof c!=="string"||!/^[_a-z][_a-z0-9]*$/.test(c)||["__proto__","prototype","constructor"].includes(c))||new Set(colunas).size!==colunas.length||!["id","codigo_qr","obra_id","status","ativo"].every(c=>colunas.includes(c)))throw Error("Formato de seleção inválido.");
+  const total=Number(data.total),registros=data.linhas.map(linha=>{
+    if(!Array.isArray(linha)||linha.length!==colunas.length)throw Error("Registro incompleto.");
+    const p=Object.fromEntries(colunas.map((c,i)=>[c,linha[i]]));
+    if(!atlasPatPodeVer(p))throw Error("Registro fora do acesso atual.");
+    return p;
+  });
+  if(total>10000)throw Error("Mais de 10.000 resultados. Refine os filtros para selecionar um lote seguro.");
+  const ids=new Set(registros.map(p=>String(p.id||""))),codigos=new Set(registros.map(p=>String(p.codigo_qr||"").trim()));
+  if(registros.length!==total||ids.size!==total||codigos.size!==total||ids.has("")||codigos.has(""))throw Error("Não foi possível confirmar todos os registros. Atualize a lista e tente novamente.");
+  return registros;
+}
+function bdrCancelarSelecaoGlobal(){
+  bdrSelecaoGlobalEmCurso=null;
+  bdrSelecaoGlobalFiltro=null;
+}
+async function bdrSelecionarPaginaEtiquetas(marcado){
+  if(bdrSelecaoGlobalEmCurso)return;
+  if(!marcado){
+    bdrCancelarSelecaoGlobal();
+    bdrEtiquetasSelecionadas.clear();
+    document.querySelectorAll(".bdr-etiqueta-check").forEach(c=>c.checked=false);
+    bdrAtualizarContadorEtiquetas();
+    return;
+  }
+  if(!bdrModoSelecaoEtiquetas)return;
+  const tarefa={},filtro=bdrPatrimonioFiltroChave();
+  bdrSelecaoGlobalEmCurso=tarefa;
+  bdrAtualizarContadorEtiquetas();
+  try{
+    const registros=await atlasPatTodosFiltrados(()=>bdrSelecaoGlobalEmCurso===tarefa&&bdrModoSelecaoEtiquetas);
+    if(bdrSelecaoGlobalEmCurso!==tarefa)return;
+    atlasPatMesclarMemoria(registros);
+    // O checkbox global representa exatamente os filtros atuais, não uma
+    // mistura silenciosa com patrimônios de pesquisas anteriores.
+    bdrEtiquetasSelecionadas.clear();
+    registros.forEach(p=>bdrEtiquetasSelecionadas.add(String(p.codigo_qr).trim()));
+    bdrSelecaoGlobalFiltro={chave:filtro,codigos:new Set(bdrEtiquetasSelecionadas)};
+    document.querySelectorAll(".bdr-etiqueta-check").forEach(c=>c.checked=bdrEtiquetasSelecionadas.has(String(c.dataset.codigo||"").trim()));
+  }catch(e){
+    if(bdrSelecaoGlobalEmCurso===tarefa)atlasAvisoPatrimonio("Seleção de patrimônios",e?.message||"Não foi possível carregar todos os registros. Nenhuma seleção parcial foi aplicada.","info");
+  }finally{
+    if(bdrSelecaoGlobalEmCurso===tarefa){bdrSelecaoGlobalEmCurso=null;bdrAtualizarContadorEtiquetas();}
+  }
+}
+
+// A selecao visual pode ser restaurada pelo navegador apos atualizar a lista.
+// Reconciliar somente itens da pagina atual; preserva os selecionados de outras paginas.
+function bdrSincronizarSelecaoVisivel(){
+  if(!bdrModoSelecaoEtiquetas) return;
   document.querySelectorAll(".bdr-etiqueta-check").forEach(check => {
-    check.checked = marcado;
-    bdrAlternarSelecaoEtiqueta(check.dataset.codigo, marcado);
+    const codigo=String(check.dataset.codigo || "").trim();
+    if(!codigo) return;
+    if(check.checked) bdrEtiquetasSelecionadas.add(codigo);
+    else bdrEtiquetasSelecionadas.delete(codigo);
   });
 }
 
 function bdrAtualizarContadorEtiquetas(){
+  bdrSincronizarSelecaoVisivel();
+  const carregando=Boolean(bdrSelecaoGlobalEmCurso);
+  const cabecalho=document.querySelector(".lista-header .bdr-check-etiqueta input");
+  const visiveis=[...document.querySelectorAll(".bdr-etiqueta-check")];
+  visiveis.forEach(c=>c.disabled=carregando);
+  if(cabecalho){
+    cabecalho.disabled=carregando;
+    const globalAtual=bdrSelecaoGlobalFiltro?.chave===bdrPatrimonioFiltroChave()?bdrSelecaoGlobalFiltro:null;
+    const marcados=globalAtual?[...globalAtual.codigos].filter(c=>bdrEtiquetasSelecionadas.has(c)).length:visiveis.filter(c=>c.checked).length;
+    const total=globalAtual?globalAtual.codigos.size:visiveis.length;
+    cabecalho.checked=Boolean(globalAtual&&total>0&&marcados===total);
+    cabecalho.indeterminate=!cabecalho.checked&&marcados>0;
+    cabecalho.setAttribute("aria-busy",String(carregando));
+  }
   const quantidade = bdrEtiquetasSelecionadas.size;
   const el = document.getElementById("bdrQtdEtiquetasSelecionadas");
   const ajuda = document.getElementById("bdrLoteAjuda");
@@ -3073,11 +3844,13 @@ function bdrAtualizarContadorEtiquetas(){
   [btnEtiquetas,btnRemessa,btnManutencao].forEach(btn=>{
     if(!btn) return;
     btn.style.display = bdrModoSelecaoEtiquetas ? "inline-flex" : "none";
-    btn.disabled = quantidade === 0;
+    btn.disabled = carregando || quantidade === 0;
   });
   if(btnEtiquetas) btnEtiquetas.textContent = quantidade ? `🏷 Etiquetas (${quantidade})` : "🏷 Etiquetas";
   if(btnRemessa) btnRemessa.textContent = quantidade ? `↔ Transferência (${quantidade})` : "↔ Transferência";
   if(btnManutencao) btnManutencao.textContent = quantidade ? `🔧 Manutenção (${quantidade})` : "🔧 Manutenção";
+  window.AtlasStatusLote?.atualizarBotoes();
+  if(carregando&&ajuda)ajuda.textContent="Carregando todos os patrimônios filtrados…";
 }
 function bdrEntrarModoSelecaoPatrimonios(){
   // Entrar no modo de seleção é uma ação normal: não exibe aviso.
@@ -3086,8 +3859,10 @@ function bdrEntrarModoSelecaoPatrimonios(){
 }
 
 function bdrPatrimoniosSelecionadosAtuais(){
+  if(bdrSelecaoGlobalEmCurso)return [];
+  bdrSincronizarSelecaoVisivel();
   const codigos = new Set(Array.from(bdrEtiquetasSelecionadas).map(v=>String(v)));
-  return patrimonios.filter(p=>codigos.has(String(p.codigo_qr || "")));
+  return patrimonios.filter(p=>atlasPatPodeVer(p)&&codigos.has(String(p.codigo_qr || "")));
 }
 
 function bdrAgruparSelecaoTransferencia(itens){
@@ -3210,13 +3985,32 @@ async function bdrEnviarSelecionadosRemessa(){
   await window.AtlasPatrimonioRemessas.abrirComPatrimonios(itens.map(p=>p.id));
 }
 
+let bdrManutencaoCarregando=null;
+async function bdrCarregarManutencaoPatrimonio(){
+  if(window.AtlasManutencao?.abrirPatrimoniosSelecionados)return;
+  if(bdrManutencaoCarregando)return bdrManutencaoCarregando;
+  bdrManutencaoCarregando=(async()=>{
+    const carregar=(url,css=false)=>new Promise((resolve,reject)=>{
+      const el=document.createElement(css?"link":"script");
+      if(css){el.rel="stylesheet";el.href=url;}else el.src=url;
+      el.onload=()=>resolve();el.onerror=()=>{el.remove();reject(new Error("Não foi possível carregar a manutenção."));};
+      document.head.appendChild(el);
+    });
+    if(!document.querySelector('link[href*="atlasManutencao.css"]'))await carregar("./CSS/atlasManutencao.css",true);
+    if(!window.AtlasWorkflowManutencao)await carregar("./JS/atlasWorkflowManutencao.js?v=20261110-escopo-obra01");
+    if(!window.AtlasManutencao?.abrirPatrimoniosSelecionados)await carregar("./JS/atlasManutencao.js?v=20261204-multiobra");
+  })().finally(()=>{bdrManutencaoCarregando=null;});
+  return bdrManutencaoCarregando;
+}
 async function bdrEnviarSelecionadosManutencao(){
+  if(!usuarioTemPermissao("MANUTENCAO_CRIAR"))return atlasAvisoPatrimonio("Manutenção patrimonial","Você não tem permissão para criar manutenção.","info");
   const itens=bdrPatrimoniosSelecionadosAtuais();
-  if(!itens.length){ atlasAvisoPatrimonio?.("Atlas Patrimônio","Selecione pelo menos um patrimônio.","info"); return; }
-  const obras=[...new Set(itens.map(p=>String(p.obra_id||"")))].filter(Boolean);
-  if(obras.length!==1){ atlasAvisoPatrimonio?.("Manutenção patrimonial","Para manutenção, selecione patrimônios que estejam atualmente na mesma obra/setor.","info"); return; }
-  if(!window.AtlasManutencao?.abrirPatrimoniosSelecionados){ alert("Central de Manutenção não está disponível."); return; }
-  await window.AtlasManutencao.abrirPatrimoniosSelecionados(itens.map(p=>p.id));
+  if(!itens.length||itens.length!==bdrEtiquetasSelecionadas.size)return atlasAvisoPatrimonio("Manutenção patrimonial","Seleção incompleta. Confira os patrimônios selecionados.","info");
+  if(itens.some(p=>!p.obra_id||p.ativo!==true||!["ESTOQUE","EM_USO","MANUTENCAO"].includes(p.status)||p.__offline_pendente||p.__atlas_remessa))return atlasAvisoPatrimonio("Manutenção patrimonial","Selecione apenas patrimônios ativos, sem remessa ou sincronização pendente.","info");
+  try{
+    await bdrCarregarManutencaoPatrimonio();
+    await window.AtlasManutencao.abrirPatrimoniosSelecionados(itens.map(p=>p.id));
+  }catch(e){atlasAvisoPatrimonio("Manutenção patrimonial",e?.message||"Não foi possível abrir a manutenção.","info");}
 }
 
 function bdrEntrarModoSelecaoEtiquetas(){
@@ -3226,6 +4020,7 @@ function bdrEntrarModoSelecaoEtiquetas(){
 }
 
 function bdrCancelarSelecaoEtiquetas(){
+  bdrCancelarSelecaoGlobal();
   bdrEtiquetasSelecionadas.clear();
   document.querySelectorAll(".bdr-etiqueta-check").forEach(c => c.checked=false);
   const checkPagina = document.querySelector('.lista-header .bdr-check-etiqueta input');
@@ -3236,6 +4031,7 @@ function bdrCancelarSelecaoEtiquetas(){
 }
 
 function bdrLimparSelecaoEtiquetas(){
+  bdrCancelarSelecaoGlobal();
   bdrEtiquetasSelecionadas.clear();
   document.querySelectorAll(".bdr-etiqueta-check").forEach(c => c.checked=false);
   bdrAtualizarContadorEtiquetas();
@@ -3250,6 +4046,7 @@ function bdrAcaoPrincipalEtiquetas(){
 }
 
 function bdrImprimirEtiquetasSelecionadas(){
+  bdrSincronizarSelecaoVisivel();
   if(!usuarioTemPermissao("PATRIMONIO_IMPRIMIR")){
     alert("Você não tem permissão para imprimir etiquetas.");
     return;
@@ -3504,9 +4301,22 @@ async function confirmarCancelamentoTransferencia(){
 
 async function abrirModal(id){
 
-  const p = patrimonios.find(
-    x => String(x.id) === String(id) || Number(x.id) === Number(id)
-  );
+  let p = patrimonios.find(x=>String(x.id)===String(id));
+  if(!p && !patrimonioOffline() && /^[1-9]\d*$/.test(String(id))){
+    const e=atlasPatEscopo(),chave=atlasPatChaveEscopo();
+    if(e&&(e.obras===null||e.obras.length))try{
+      let q=db().from("patrimonio").select("*").eq("id",id);
+      if(e.obras)q=q.in("obra_id",e.obras);
+      q=atlasMostrarInativos?q.eq("ativo",false):q.neq("ativo",false);
+      const {data,error}=await q.maybeSingle();if(error)throw error;
+      if(data&&chave===atlasPatChaveEscopo()&&atlasPatPodeVer(data,e)){
+        [p]=await atlasAplicarTransferenciasAtivasNaLista([data],true);
+        if(chave!==atlasPatChaveEscopo())return;
+        atlasPatMesclarMemoria([p]);
+      }
+    }catch(e){console.warn("Patrimônio: detalhe indisponível.",e?.message||e);}
+  }
+  if(p&&(atlasPatAcessoNegado||!atlasPatPodeVer(p)))p=null;
 
   if(!p){
     alert("Patrimônio não encontrado.");
@@ -3530,9 +4340,12 @@ async function abrirModal(id){
     ${bdrLinhaInfo("Código", p.codigo_qr)}
     ${bdrLinhaInfo("Código antigo", p.codigo_antigo)}
     ${bdrLinhaInfo("NCM", p.ncm)}
-    ${bdrLinhaInfo("Número da NF-e", p.numero_nfe)}
+    ${bdrLinhaInfo("Número da NF-e", atlasFiscalEscapar(p.numero_nfe))}
+    ${bdrLinhaInfo("CNPJ do fornecedor", atlasFiscalEscapar(atlasFiscalFormatarCnpj(p.fornecedor_cnpj)))}
+    ${bdrLinhaInfo("Data de emissão da NF-e", p.data_emissao_nfe ? atlasFiscalEscapar(p.data_emissao_nfe.split("-").reverse().join("/")) : null)}
+    ${bdrLinhaInfo("Chave de acesso da NF-e", atlasFiscalEscapar(p.chave_nfe))}
     ${bdrLinhaInfo("Descrição", p.descricao)}
-    ${bdrLinhaInfo("Fornecedor", p.fornecedor)}
+    ${bdrLinhaInfo("Fornecedor", atlasFiscalEscapar(p.fornecedor))}
     ${bdrLinhaInfo("Data de aquisição", p.data_compra ? new Date(p.data_compra + "T00:00:00").toLocaleDateString("pt-BR") : null)}
     ${bdrLinhaInfo("Responsável", p.responsavel)}
     ${bdrLinhaInfo("Departamento / setor", p.departamento)}
@@ -3548,6 +4361,7 @@ async function abrirModal(id){
     ${bdrLinhaInfo("Observação", p.observacao)}
   `;
 
+  window.AtlasGaleria?.montarPatrimonio(document.getElementById("atlasGaleriaPatrimonio"),p,{patrimonioId:p.id,editar:p.ativo===true && (usuarioOwnerBDR() || usuarioTemPermissao("PATRIMONIO_EDITAR"))});
   document.getElementById("observacaoMov").value = "";
   document.getElementById("novaObraSelect").value = "";
   atlasSincronizarDestinoTransferencia();
@@ -3668,6 +4482,7 @@ function fecharHistoricoPatrimonioAtual(){
 }
 
 function fecharModal(){
+  atlasSeletoresDestino.get(document.getElementById("novaObraSelect"))?.fechar();
   document.getElementById("modalBg").style.display = "none";
   patrimonioSelecionado = null;
 }
@@ -4287,10 +5102,6 @@ async function atlasNotificarExclusaoPatrimonio({ patrimonio, motivo, usuarioNom
       await atlasBuscarDestinatariosNotificacaoPatrimonio(empresaId, patrimonio?.obra_id);
 
     if(!destinatarios.length){
-      console.info(
-        "Atlas Patrimônio: exclusão concluída sem alerta azul. " +
-        "Nenhum outro usuário ativo está marcado para receber notificações."
-      );
       return true;
     }
 
@@ -4431,10 +5242,6 @@ async function atlasNotificarReativacaoPatrimonio({ patrimonio, usuarioNome, obr
       await atlasBuscarDestinatariosNotificacaoPatrimonio(empresaId, patrimonio?.obra_id);
 
     if(!destinatarios.length){
-      console.info(
-        "Atlas Patrimônio: reativação concluída sem alerta azul. " +
-        "Nenhum outro usuário ativo está marcado para receber notificações."
-      );
       return true;
     }
 
@@ -4837,7 +5644,7 @@ function montarCamposEdicaoPorTipo(){
     box.innerHTML = `
       <input id="edit_marca" placeholder="Marca">
       <input id="edit_modelo" placeholder="Modelo">
-      <input id="edit_numero_serie" placeholder="Número de série">
+      <input id="edit_numero_serie" name="atlas_identificador_edicao" autocomplete="off" spellcheck="false" placeholder="Número de série">
     `;
   }
 
@@ -4860,7 +5667,7 @@ function montarCamposEdicaoPorTipo(){
     box.innerHTML = `
       <input id="edit_marca" placeholder="Marca">
       <input id="edit_modelo" placeholder="Modelo">
-      <input id="edit_numero_serie" placeholder="Número de série">
+      <input id="edit_numero_serie" name="atlas_identificador_edicao" autocomplete="off" spellcheck="false" placeholder="Número de série">
       <input id="edit_potencia" placeholder="Potência">
       <input id="edit_horimetro" placeholder="Horímetro">
       <input id="edit_combustivel" placeholder="Combustível">
@@ -4874,8 +5681,7 @@ function montarCamposEdicaoPorTipo(){
       <textarea id="edit_descricao" class="atlas-campo-largo" placeholder="Descrição detalhada do imobilizado"></textarea>
       <input id="edit_marca" placeholder="Marca / fabricante">
       <input id="edit_modelo" placeholder="Modelo">
-      <input id="edit_numero_serie" placeholder="Número de série, patrimônio do fabricante ou identificação">
-      <input id="edit_fornecedor" placeholder="Fornecedor">
+      <input id="edit_numero_serie" name="atlas_identificador_edicao" autocomplete="off" spellcheck="false" placeholder="Número de série, patrimônio do fabricante ou identificação">
       <input id="edit_data_compra" type="date" title="Data de aquisição">
       <input id="edit_responsavel" placeholder="Responsável pelo bem">
       <input id="edit_departamento" placeholder="Departamento / setor">
@@ -4887,7 +5693,7 @@ function montarCamposEdicaoPorTipo(){
     box.innerHTML = `
       <input id="edit_marca" placeholder="Marca/Fabricante">
       <input id="edit_modelo" placeholder="Modelo/Descrição">
-      <input id="edit_numero_serie" placeholder="Número de série">
+      <input id="edit_numero_serie" name="atlas_identificador_edicao" autocomplete="off" spellcheck="false" placeholder="Número de série">
     `;
   }
 
@@ -4896,7 +5702,7 @@ function montarCamposEdicaoPorTipo(){
       <input id="edit_tipo_outro" placeholder="Descreva o tipo do ativo">
       <input id="edit_marca" placeholder="Marca/Fabricante">
       <input id="edit_modelo" placeholder="Modelo/Descrição">
-      <input id="edit_numero_serie" placeholder="Número de série">
+      <input id="edit_numero_serie" name="atlas_identificador_edicao" autocomplete="off" spellcheck="false" placeholder="Número de série">
     `;
   }
 }
@@ -4952,7 +5758,7 @@ function abrirEdicao(){
   bdrSetValorCampo("edit_modelo", patrimonioSelecionado.modelo || "");
   bdrSetValorCampo("edit_numero_serie", patrimonioSelecionado.numero_serie || "");
   bdrSetValorCampo("edit_descricao", patrimonioSelecionado.descricao || "");
-  bdrSetValorCampo("edit_fornecedor", patrimonioSelecionado.fornecedor || "");
+  atlasFiscalCarregar("edit_", patrimonioSelecionado);
   bdrSetValorCampo("edit_data_compra", patrimonioSelecionado.data_compra || "");
   bdrSetValorCampo("edit_responsavel", patrimonioSelecionado.responsavel || "");
   bdrSetValorCampo("edit_departamento", patrimonioSelecionado.departamento || "");
@@ -4993,6 +5799,7 @@ async function salvarEdicaoPatrimonio(){
     return;
   }
 
+  if(!await atlasValidarDadosFiscais("edit_")) return;
   const tipoEditado = valor("edit_tipo_item") || patrimonioSelecionado.tipo_item;
 
   const dadosAtualizados = {
@@ -5023,6 +5830,7 @@ async function salvarEdicaoPatrimonio(){
     codigo_antigo: valor("edit_codigo_antigo") || null,
     ncm: valor("edit_ncm") || null,
     numero_nfe: valor("edit_numero_nfe") || null,
+    ...atlasFiscalDados("edit_"),
     observacao: valor("edit_observacao") || null
   };
 
@@ -5088,7 +5896,7 @@ async function salvarEdicaoPatrimonio(){
 
   patrimonios = patrimonios.map(p =>
     Number(p.id) === Number(patrimonioSelecionado.id)
-      ? {...p, ...dadosAtualizados, __offline_pendente:!!respEdicao.offlineFirst}
+      ? {...p, ...dadosAtualizados, ...(respEdicao.data?.[0] || {}), __offline_pendente:!!respEdicao.offlineFirst}
       : p
   );
 
@@ -5122,7 +5930,25 @@ async function iniciar(){
   // contexto do usuário autenticado a partir da fonte oficial. Assim,
   // alterações de obras/permissões feitas por um administrador passam a
   // valer no próximo carregamento do módulo sem depender de logout/cache.
-  if(window.BDRAcessoObras?.sincronizarUsuarioAtual){
+  const motor=atlasPatMotorCentral();
+  if(motor?.confirmarPerfil && usuarioAtual()?.auth_user_id && navigator.onLine!==false){
+    try{
+      await motor.confirmarPerfil();
+      atlasPatMotorConfirmado=motor;
+    }catch(_){
+      // Não transformar uma falha de autenticação em acesso por cache.
+      atlasPatValidacaoCentralFalhou=true;
+      atlasPatAcessoNegado=true;
+      patrimonios=[];
+      const lista=document.getElementById("lista");
+      if(lista){
+        lista.textContent="Não foi possível confirmar sua sessão. Recarregue a página para tentar novamente.";
+        lista.inert=false;
+        lista.removeAttribute("aria-busy");
+      }
+      return;
+    }
+  }else if(window.BDRAcessoObras?.sincronizarUsuarioAtual){
     await window.BDRAcessoObras.sincronizarUsuarioAtual();
   }
 
@@ -5135,14 +5961,18 @@ async function iniciar(){
     console.warn("Supabase não carregado. Tentando cache local.");
   }
 
-  const onlineReal = await patrimonioOnlineReal();
+  const inicio=performance.now();
+  atlasTemposPatrimonio={};
+  const [onlineReal] = await Promise.all([patrimonioOnlineReal(),atlasCarregarEscoposPatrimonio()]);
+  atlasTemposPatrimonio.escopo_e_conexao_ms=Math.round(performance.now()-inicio);
 
   if(!onlineReal){
     BDR_PATRIMONIO_ONLINE_REAL = false;
     mostrarAvisoModoOffline();
   }
 
-  await carregarObras();
+  const prepararObras=(async()=>{
+  await carregarObras(onlineReal,true);
 
   if(usuarioPodeLancarQualquerObra()){
     const obraSalva = localStorage.getItem("obraAtivaId");
@@ -5172,8 +6002,20 @@ async function iniciar(){
   }
 
   atualizarVisualTrava();
+  if(!usuarioPodeLancarQualquerObra()) aplicarRegraObraLancamentoBDR();
+  atlasCompactarObraPatrimonio();
   aplicarPermissoesTela();
   aplicarMenuPorPermissaoBDR();
+  window.atlasSincronizarCombosPatrimonio?.();
+  const buscaObra=document.getElementById("obraBusca");
+  if(buscaObra) buscaObra.placeholder=idsObrasAtuacaoUsuarioBDR().length===0 && !usuarioPodeVerTodasObras() ? "Nenhuma obra autorizada" : "Digite o codigo ou nome da obra...";
+  document.getElementById("cardObraLancamento")?.removeAttribute("data-obras-pendentes");
+  document.documentElement.classList.remove("atlas-previa-obra-unica");
+  document.getElementById("cardEntradaPatrimonio")?.removeAttribute("inert");
+  document.getElementById("cardBuscaPatrimonio")?.removeAttribute("inert");
+
+  atlasTemposPatrimonio.obras_ms=Math.round(performance.now()-inicio);
+  })();
 
   // Quando a notificação for clicada, abre diretamente o patrimônio excluído.
   const parametros = new URLSearchParams(window.location.search);
@@ -5186,9 +6028,9 @@ async function iniciar(){
     if(filtroStatus) filtroStatus.value = "INATIVO";
   }
 
-  await carregarPatrimonios();
-  await atlasCarregarCatalogoGlobalPatrimonio();
-  await carregarManutencoesPatrimonio();
+  await carregarPatrimonios(onlineReal,{inicial:true,antesRenderizar:prepararObras});
+  atlasTemposPatrimonio.total_apos_sessao_ms=Math.round(performance.now()-inicio);
+  await Promise.all([atlasCarregarCatalogoGlobalPatrimonio(),carregarManutencoesPatrimonio()]);
   aplicarPermissoesTela();
 
   if(abrirInativoId && atlasMostrarInativos && atlasPodeVerInativos()){
@@ -5198,10 +6040,11 @@ async function iniciar(){
 
 
 async function bdrTentarSincronizarPendenciasPatrimonio(){
-  const onlineReal = await patrimonioOnlineReal();
-  if(!onlineReal) return;
-
+  if(atlasPatSyncEmCurso)return;
+  atlasPatSyncEmCurso=true;
   try{
+    const onlineReal = await patrimonioOnlineReal();
+    if(!onlineReal) return;
     if(typeof BDRSyncCenter?.atualizar === "function"){
       await BDRSyncCenter.atualizar();
     }
@@ -5214,12 +6057,33 @@ async function bdrTentarSincronizarPendenciasPatrimonio(){
       await sincronizarOffline();
     }
 
-    await carregarPatrimonios();
-    await carregarManutencoesPatrimonio();
+    await carregarPatrimonios(undefined,{silenciosa:atlasPatPaginaOnline});
+    await Promise.all([atlasCarregarCatalogoGlobalPatrimonio(),carregarManutencoesPatrimonio()]);
   }catch(e){
     console.warn("Patrimônio: tentativa de sincronização automática falhou:", e);
-  }
+  }finally{atlasPatSyncEmCurso=false;}
 }
+
+// Reconsulta leve da página autorizada; não baixa a base inteira, não sincroniza
+// fila offline e não substitui a tela durante a edição ou seleção em lote.
+function atlasPatPodeAtualizarSilencioso(emConsulta=false,duranteSync=false){
+  if(document.hidden||window.frameElement?.getAttribute("aria-hidden")==="true")return false;
+  if(!atlasPatPaginaOnline||!atlasPatAuthUid||!atlasPatSessao||atlasPatAcessoNegado||patrimonioOffline()||!bdrPatrimonioOnlineLocalRapido())return false;
+  if((!emConsulta&&atlasPatConsultaAbort)||bdrBuscaPatrimonioTimer||bdrModoSelecaoEtiquetas||bdrSelecaoGlobalEmCurso)return false;
+  if(!emConsulta&&!duranteSync&&atlasPatSyncEmCurso)return false;
+  const modal=document.getElementById("modalBg");
+  if(modal&&getComputedStyle(modal).display!=="none")return false;
+  const lista=document.getElementById("lista");
+  if(!lista||lista.contains(document.activeElement))return false;
+  return !patrimonios.some(p=>p.__offline_pendente);
+}
+function atlasPatAtualizarSilencioso(){
+  if(!atlasPatPodeAtualizarSilencioso()||Date.now()-atlasPatUltimaConsultaEm<1800)return;
+  void atlasPatConsultarPagina({silenciosa:true});
+}
+window.addEventListener("atlas:ativar",atlasPatAtualizarSilencioso);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)atlasPatAtualizarSilencioso();});
+setInterval(atlasPatAtualizarSilencioso,6000);
 
 function bdrPatrimonioOnlineLocalRapido(){
   // Não consulta Supabase aqui. Evita flood offline.
@@ -5239,6 +6103,7 @@ function bdrPatrimonioOnlineLocalRapido(){
 window.addEventListener("offline", () => {
   BDR_PATRIMONIO_ONLINE_REAL = false;
   window.BDR_PATRIMONIO_ONLINE_REAL = false;
+  void atlasPatCarregarOffline();
   mostrarAvisoModoOffline();
 });
 
@@ -5264,17 +6129,23 @@ setInterval(async () => {
   await bdrTentarSincronizarPendenciasPatrimonio();
 }, 30000);
 
-iniciar();
+iniciar().catch(erro=>{
+  console.error("Patrimônio: falha na inicialização.",erro);
+  const lista=document.getElementById("lista");
+  if(lista) lista.textContent="Não foi possível inicializar o Patrimônio. Recarregue a página para tentar novamente.";
+});
 
 // Interface oficial do módulo Patrimônio para Remessas, Histórico e demais módulos integrados.
-// A lista continua sendo a mesma fonte de verdade já carregada pelo Patrimônio.
+// A memória contém os itens visitados e selecionados; a listagem online usa a RPC.
 window.AtlasPatrimonioAPI = Object.freeze({
   listar: () => patrimonios,
+  todosFiltrados: atlasPatTodosFiltrados,
   obras: () => obras,
   destinosTransferencia: () => [...atlasObrasTransferenciaCarregadas],
   selecionado: () => patrimonioSelecionado,
   recarregar: () => carregarPatrimonios(),
-  renderizar: () => renderizarPatrimonios()
+  renderizar: () => renderizarPatrimonios(),
+  desempenho: () => ({...atlasTemposPatrimonio})
 });
 
 /* =========================================================
@@ -5294,36 +6165,29 @@ window.AtlasPatrimonioAPI = Object.freeze({
     return [...(select?.options || [])].filter(op => !op.hidden && !op.disabled);
   }
 
+  function fecharCombo(combo){
+    combo.classList.remove("aberto");
+    combo.querySelector(".atlas-combo-input")?.setAttribute("aria-expanded", "false");
+    sincronizarCombo(document.getElementById(combo.dataset.select));
+  }
+
   function fecharTodos(exceto){
     document.querySelectorAll(".atlas-combo.aberto").forEach(c => {
-      if(c !== exceto) c.classList.remove("aberto");
+      if(c !== exceto) fecharCombo(c);
     });
+  }
+
+  function abrirCombo(combo, select, termo=""){
+    if(select.disabled) return;
+    fecharTodos(combo);
+    combo.classList.add("aberto");
+    combo.querySelector(".atlas-combo-input")?.setAttribute("aria-expanded", "true");
+    montarMenu(combo, select, termo);
   }
 
   function montarMenu(combo, select, termo=""){
     const menu = combo.querySelector(".atlas-combo-menu");
 
-    // A barra de rolagem faz parte do combo. Clicar/arrastar nela não pode fechar a lista.
-    if(menu && !menu.dataset.scrollProtegido){
-      menu.dataset.scrollProtegido = "1";
-
-      menu.addEventListener("pointerdown", (e) => {
-        combo.dataset.interagindoMenu = "1";
-        e.stopPropagation();
-      });
-
-      menu.addEventListener("mousedown", (e) => {
-        combo.dataset.interagindoMenu = "1";
-        e.stopPropagation();
-      });
-
-      const liberarInteracaoMenu = () => {
-        setTimeout(() => { delete combo.dataset.interagindoMenu; }, 80);
-      };
-      menu.addEventListener("pointerup", liberarInteracaoMenu);
-      menu.addEventListener("mouseup", liberarInteracaoMenu);
-      menu.addEventListener("pointercancel", liberarInteracaoMenu);
-    }
     if(!menu) return;
 
     const normaliza = s => String(s || "")
@@ -5349,15 +6213,12 @@ window.AtlasPatrimonioAPI = Object.freeze({
       btn.textContent = String(op.textContent || "").trim();
       btn.dataset.value = op.value;
 
-      btn.addEventListener("mousedown", e => {
-        e.preventDefault();
+      // Não tira o foco do campo ao selecionar com o mouse.
+      btn.addEventListener("mousedown", e => e.preventDefault());
+      btn.addEventListener("click", () => {
         select.value = op.value;
+        fecharCombo(combo);
         select.dispatchEvent(new Event("change", {bubbles:true}));
-
-        const input = combo.querySelector(".atlas-combo-input");
-        if(input) input.value = String(op.textContent || "").trim();
-
-        combo.classList.remove("aberto");
       });
 
       menu.appendChild(btn);
@@ -5390,6 +6251,7 @@ window.AtlasPatrimonioAPI = Object.freeze({
     input.autocomplete = "off";
     input.spellcheck = false;
     input.setAttribute("aria-label", select.options?.[0]?.textContent || select.id);
+    input.setAttribute("aria-expanded", "false");
 
     const menu = document.createElement("div");
     menu.className = "atlas-combo-menu";
@@ -5400,20 +6262,12 @@ window.AtlasPatrimonioAPI = Object.freeze({
 
     sincronizarCombo(select);
 
-    // Mesmo comportamento do seletor "Obra de lançamento":
-    // clicar/focar abre a lista completa sem transformar o texto atual em filtro.
-    input.addEventListener("focus", () => {
-      if(input.disabled) return;
-      fecharTodos(combo);
-      combo.classList.add("aberto");
-      montarMenu(combo, select, "");
-    });
-
+    // O clique é a única origem da alternância pelo mouse/toque.
+    // Foco e clique não podem abrir a mesma lista duas vezes.
     input.addEventListener("click", () => {
       if(input.disabled) return;
-      fecharTodos(combo);
-      combo.classList.add("aberto");
-      montarMenu(combo, select, "");
+      if(combo.classList.contains("aberto")) fecharCombo(combo);
+      else abrirCombo(combo, select);
     });
 
     // A opção genérica (valor vazio) é estado do filtro, não texto de pesquisa.
@@ -5430,35 +6284,26 @@ window.AtlasPatrimonioAPI = Object.freeze({
       }
     });
 
-    // Só filtra quando o usuário realmente digita.
+    // Digitação abre a lista e filtra normalmente.
     input.addEventListener("input", () => {
       if(input.disabled) return;
-      combo.classList.add("aberto");
-      montarMenu(combo, select, input.value);
+      abrirCombo(combo, select, input.value);
     });
 
-    input.addEventListener("blur", () => {
-      setTimeout(() => {
-        if(combo.dataset.interagindoMenu === "1") return;
-        if(!combo.contains(document.activeElement)){
-          combo.classList.remove("aberto");
-          sincronizarCombo(select);
-        }
-      }, 140);
-    });
-
+    // Sem fechamento por blur: a barra de rolagem pode retirar o foco
+    // do input sem que o usuário tenha saído do componente.
     input.addEventListener("keydown", e => {
       if(e.key === "Escape"){
-        combo.classList.remove("aberto");
-        input.value = textoOpcaoSelecionada(select);
-        input.blur();
+        fecharCombo(combo);
+      }
+      if(e.key === "ArrowDown" && !combo.classList.contains("aberto")){
+        e.preventDefault();
+        abrirCombo(combo, select);
       }
       if(e.key === "Enter"){
-        const primeira = menu.querySelector(".atlas-combo-opcao");
-        if(primeira){
-          e.preventDefault();
-          primeira.dispatchEvent(new MouseEvent("mousedown", {bubbles:true}));
-        }
+        e.preventDefault();
+        if(!combo.classList.contains("aberto")) abrirCombo(combo, select);
+        else menu.querySelector(".atlas-combo-opcao")?.click();
       }
     });
 
@@ -5477,15 +6322,13 @@ window.AtlasPatrimonioAPI = Object.freeze({
   function iniciar(){
     IDS.forEach(id => criarCombo(document.getElementById(id)));
 
-    document.addEventListener("mousedown", e => {
-      if(!e.target.closest(".atlas-combo")){
-        document.querySelectorAll(".atlas-combo").forEach(combo => {
-          const id = combo.dataset.select;
-          const select = id ? document.getElementById(id) : null;
-          if(select) sincronizarCombo(select);
-        });
-        fecharTodos();
-      }
+    // Só fecha ao iniciar interação fora da lista ou mudar o foco
+    // para outro componente (Tab). Arrastar a rolagem não fecha.
+    const fecharFora = e => fecharTodos(e.target.closest?.(".atlas-combo"));
+    document.addEventListener("pointerdown", fecharFora, true);
+    document.addEventListener("focusin", fecharFora, true);
+    document.addEventListener("keydown", e => {
+      if(e.key === "Escape") fecharTodos();
     });
   }
 
@@ -5531,111 +6374,4 @@ window.AtlasPatrimonioAPI = Object.freeze({
 
   campo.addEventListener("input", removerCaixasDoNome, true);
   campo.addEventListener("focus", removerCaixasDoNome, true);
-})();
-
-
-
-/* Seletores do cadastro: apresentação responsiva, mantendo o select original
-   como fonte única de valores e eventos de negócio. */
-(function atlasSeletoresCadastroMobile() {
-  const ids = ["tipo_item", "status_inicial", "estado_conservacao"];
-  const media = window.matchMedia("(max-width: 700px)");
-  let aberto = null;
-
-  function fechar() {
-    if (!aberto) return;
-    aberto.menu.remove();
-    aberto.botao.setAttribute("aria-expanded", "false");
-    aberto = null;
-  }
-
-  function posicionar() {
-    if (!aberto) return;
-    const rect = aberto.botao.getBoundingClientRect();
-    const viewport = window.visualViewport;
-    const altura = viewport ? viewport.height : window.innerHeight;
-    const topo = viewport ? viewport.offsetTop : 0;
-    const largura = viewport ? viewport.width : window.innerWidth;
-    const esquerda = viewport ? viewport.offsetLeft : 0;
-    const margem = 10;
-    const limiteInferior = topo + altura - margem;
-    const espacoAbaixo = limiteInferior - rect.bottom;
-    const espacoAcima = rect.top - topo - margem;
-    const acima = espacoAbaixo < 185 && espacoAcima > espacoAbaixo;
-    const disponivel = Math.max(90, acima ? espacoAcima - 6 : espacoAbaixo - 6);
-    const alturaMenu = Math.min(280, disponivel);
-    aberto.menu.style.maxHeight = `${alturaMenu}px`;
-    aberto.menu.style.width = `${Math.min(rect.width, largura - margem * 2)}px`;
-    aberto.menu.style.left = `${Math.max(esquerda + margem, Math.min(rect.left, esquerda + largura - margem - rect.width))}px`;
-    aberto.menu.style.top = `${acima ? Math.max(topo + margem, rect.top - alturaMenu - 5) : rect.bottom + 5}px`;
-  }
-
-  function iniciar(select) {
-    if (!select || select.dataset.atlasMobileSelect === "ativo") return;
-    const botao = document.createElement("button");
-    botao.type = "button";
-    botao.className = "atlas-mobile-select-trigger";
-    botao.setAttribute("aria-haspopup", "listbox");
-    botao.setAttribute("aria-expanded", "false");
-    botao.setAttribute("aria-label", select.getAttribute("aria-label") || select.options[0]?.textContent.trim() || "Selecionar");
-    select.insertAdjacentElement("afterend", botao);
-    select.classList.add("atlas-mobile-select-original");
-    select.dataset.atlasMobileSelect = "ativo";
-
-    function atualizar() {
-      botao.textContent = select.selectedOptions[0]?.textContent.trim() || "Selecione";
-      botao.disabled = select.disabled;
-    }
-    atualizar();
-    select.addEventListener("change", atualizar);
-    const observer = new MutationObserver(atualizar);
-    observer.observe(select, {childList:true, subtree:true, attributes:true, attributeFilter:["disabled"]});
-
-    botao.addEventListener("click", () => {
-      if (!media.matches || select.disabled) return;
-      if (aberto?.botao === botao) { fechar(); return; }
-      fechar();
-      const menu = document.createElement("div");
-      menu.className = "atlas-mobile-select-menu";
-      menu.setAttribute("role", "listbox");
-      menu.setAttribute("aria-label", botao.getAttribute("aria-label"));
-      [...select.options].forEach(option => {
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = "atlas-mobile-select-option";
-        item.setAttribute("role", "option");
-        item.setAttribute("aria-selected", String(option.selected));
-        item.textContent = option.textContent.trim();
-        item.disabled = option.disabled;
-        if (option.selected) item.classList.add("selecionado");
-        item.addEventListener("click", () => {
-          if (select.value !== option.value) {
-            select.value = option.value;
-            select.dispatchEvent(new Event("change", {bubbles:true}));
-          }
-          atualizar();
-          fechar();
-          botao.focus({preventScroll:true});
-        });
-        menu.appendChild(item);
-      });
-      document.body.appendChild(menu);
-      aberto = {menu, botao};
-      botao.setAttribute("aria-expanded", "true");
-      posicionar();
-      menu.querySelector(".selecionado")?.scrollIntoView({block:"nearest"});
-    });
-  }
-
-  document.addEventListener("pointerdown", event => {
-    if (aberto && !aberto.menu.contains(event.target) && !aberto.botao.contains(event.target)) fechar();
-  }, true);
-  document.addEventListener("keydown", event => { if (event.key === "Escape") fechar(); });
-  window.addEventListener("resize", posicionar);
-  window.addEventListener("scroll", fechar, true);
-  window.visualViewport?.addEventListener("resize", posicionar);
-  media.addEventListener("change", fechar);
-  const carregar = () => ids.forEach(id => iniciar(document.getElementById(id)));
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", carregar);
-  else carregar();
 })();

@@ -8,8 +8,8 @@
       this.classList.add('bdr-topbar');
       this.innerHTML = `
         <div class="atlas-topo-identificacao">
-          <div id="atlasShellTitulo" class="bdr-topbar-title">Atlas</div>
-          <div id="atlasShellSubtitulo" class="bdr-topbar-sub">Carregando módulo...</div>
+          <div id="atlasShellTitulo" class="bdr-topbar-title"></div>
+          <div id="atlasShellSubtitulo" class="bdr-topbar-sub"></div>
         </div>
 
         <div id="atlasFeedbackSlot" class="atlas-feedback-slot" aria-live="polite" aria-atomic="true"></div>
@@ -19,7 +19,8 @@
           <span><b>Atualização de segurança pendente</b><small>Concluir agora</small></span>
         </button>
 
-        <div class="bdr-top-actions">
+        <div class="bdr-top-actions"${document.body.classList.contains('atlas-shell-page')?' data-atlas-com-loading="1"':''}>
+          <div id="atlasComAcoes" hidden></div>
           <div class="notif-wrap">
             <button class="notif-btn" type="button" title="Notificações"
               data-atlas-toggle="notifications" aria-label="Abrir notificações">
@@ -52,6 +53,27 @@
             </div>
           </div>
         </div>`;
+      // O shell define a identificação pela rota antes de validar a sessão.
+      // Não publicar um título provisório que pisca durante o carregamento.
+      this.querySelector('#atlasShellTitulo').textContent=this.dataset.titulo||'BDR Gestão';
+      this.querySelector('#atlasShellSubtitulo').textContent=this.dataset.subtitulo||'';
+      // Uma única liberação visual após as consultas iniciais; fora da shell, não interfere.
+      const actions=this.querySelector('[data-atlas-com-loading]');
+      if(actions){
+        const ready=new Set();
+        const release=()=>{actions.removeAttribute('data-atlas-com-loading');clearTimeout(timeout);};
+        const timeout=setTimeout(release,8000); // Não bloqueia o sininho se algum serviço falhar.
+        actions.atlasComReady=key=>{ready.add(key);if(ready.has('comunicacao')&&ready.has('sininho'))release();};
+      }
+      // Comunicação é um piloto: iniciar somente após habilitação explícita do backend.
+      if(window.AtlasComunicacaoHabilitada === true && (document.body.classList.contains('atlas-shell-page') || document.getElementById('atlasHeader'))){
+        if(!document.getElementById('atlasComScript')){
+          const script = document.createElement('script');
+          script.id = 'atlasComScript';
+          script.src = new URL('./JS/atlasComunicacao.js', document.baseURI).href;
+          document.head.appendChild(script);
+        }
+      }
     }
   }
 

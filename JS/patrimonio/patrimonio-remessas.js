@@ -5,9 +5,11 @@
 
   const state = {
     remessas:[],
+    recebimentosAutorizados:new Set(),
     itensSelecionados:new Set(),
     schemaDisponivel:null,
     carregando:false,
+    enviando:false,
     modoSelecao:false,
     obraOrigemSelecao:null,
     itensEmTransito:new Map()
@@ -39,16 +41,19 @@
     return new Set(ids);
   }
   function remessaVisivel(r){ const set=idsObrasUsuario(); return !set || set.has(texto(r.obra_origem_id)) || set.has(texto(r.obra_destino_id)); }
-  // Recebimento é operacional e endereçado: somente a obra principal/ativa do
-  // usuário pode receber. obras_liberadas, MASTER e visão global não transformam
-  // o usuário em destinatário de outra obra.
-  function obraOperacionalUsuario(){ return texto(usuario().obra_id); }
-  function remessaDestinoUsuario(r){
-    const destino=texto(r?.obra_destino_id);
-    const operacional=obraOperacionalUsuario();
-    return !!destino && !!operacional && destino===operacional;
+  async function atualizarRecebimentosAutorizados(){
+    state.recebimentosAutorizados=new Set();
+    const {data,error}=await db().rpc('atlas_rp_recebimentos_autorizados');
+    if(error)throw error;
+    if(!Array.isArray(data))throw new Error('Autorização de recebimento indisponível.');
+    state.recebimentosAutorizados=new Set(data.map(Number));
   }
-  function statusAmigavel(status){ return ({EM_USO:'EM USO',EM_TRANSITO:'EM TRÂNSITO',ESTOQUE:'ESTOQUE',RECEBIDA:'RECEBIDA',RECEBIDA_DIVERGENCIA:'RECEBIDA COM DIVERGÊNCIA',CANCELADA:'RECUSADA'})[texto(status)] || texto(status).replaceAll('_',' '); }
+  function remessaDestinoUsuario(r){
+    if(r?.status==='EM_TRANSITO')return state.recebimentosAutorizados.has(Number(r.id));
+    const u=usuario();
+    return Number(r?.recebido_por_id)===Number(u.id||u.usuario_id||0) || texto(r?.obra_destino_id)===texto(u.obra_id);
+  }
+  function statusAmigavel(status){ return ({ANALISE_FISCAL:'ANÁLISE FISCAL',AGUARDANDO_NFE:'AGUARDANDO NF-e',AGUARDANDO_EXPEDICAO:'LIBERADO',RESERVADO:'RESERVADO',EM_USO:'EM USO',EM_TRANSITO:'EM TRÂNSITO',ESTOQUE:'ESTOQUE',RECEBIDA:'RECEBIDA',RECEBIDA_DIVERGENCIA:'RECEBIDA COM DIVERGÊNCIA',CANCELADA:'RECUSADA'})[texto(status)] || texto(status).replaceAll('_',' '); }
   function statusPatrimonio(p){
     const status=texto(p?.status||'SEM STATUS');
     return {texto:statusAmigavel(status),classe:status.replaceAll(' ','-').replaceAll('_','-').replaceAll('Ç','C').replaceAll('Ã','A')};
@@ -75,11 +80,9 @@
   }
 
   function opcoesObra(selected, lista=obras()){
-    const mobile=window.matchMedia?.('(max-width:760px)')?.matches;
     return lista.map(o=>{
       const nomeCompleto=(o.codigo_obra?o.codigo_obra+' - ':'')+(o.nome||o.setor_obra||'Obra');
-      const nomeExibido=mobile && nomeCompleto.length>38 ? nomeCompleto.slice(0,35).trimEnd()+'…' : nomeCompleto;
-      return `<option value="${esc(o.id)}" title="${esc(nomeCompleto)}" ${String(o.id)===String(selected||'')?'selected':''}>${esc(nomeExibido)}</option>`;
+      return `<option value="${esc(o.id)}" title="${esc(nomeCompleto)}" ${String(o.id)===String(selected||'')?'selected':''}>${esc(nomeCompleto)}</option>`;
     }).join('');
   }
 
@@ -90,16 +93,27 @@
     return `RP-${data}-${hora}`;
   }
 
-  async function carregarRemessas(){
+  async function carregarRemessas(renderizar=true){
     if(state.carregando || !(await schemaOk())){ atualizarResumo(); return; }
     state.carregando=true;
     try{
       const {data,error}=await db().from('atlas_patrimonio_remessas').select('*').order('enviado_em',{ascending:false}).limit(200);
       if(error) throw error;
       state.remessas=data||[];
+      try{
+        await atualizarRecebimentosAutorizados();
+        const mapa=new Map(state.remessas.map(r=>[Number(r.id),r]));
+        const faltantes=[...state.recebimentosAutorizados].filter(id=>!mapa.has(id));
+        for(let i=0;i<faltantes.length;i+=100){
+          const res=await db().from('atlas_patrimonio_remessas').select('*').in('id',faltantes.slice(i,i+100));
+          if(res.error)throw res.error;
+          (res.data||[]).forEach(r=>mapa.set(Number(r.id),r));
+        }
+        state.remessas=[...mapa.values()];
+      }catch(e){console.warn('Atlas: recebimentos autorizados indisponíveis',e.message||e);}
       await carregarItensEmTransito();
       atualizarResumo();
-      if(typeof window.renderizarPatrimonios==='function') window.renderizarPatrimonios();
+      if(renderizar!==false && typeof window.renderizarPatrimonios==='function') window.renderizarPatrimonios();
     }catch(e){ console.warn('Atlas Remessas: falha ao carregar',e.message||e); }
     finally{ state.carregando=false; }
   }
@@ -167,11 +181,17 @@
       atualizarSelecionados();
       return;
     }
-    box.innerHTML=lista.map(p=>`<div class="atlas-remessa-item atlas-remessa-item-revisao">
-      <span class="atlas-remessa-item-check">✓</span>
-      <div class="atlas-remessa-item-ident"><strong>${esc(p.codigo_qr||'-')}</strong><span>${esc(p.nome_bem||'-')}</span></div>
-      <div class="atlas-remessa-item-info"><span class="atlas-remessa-item-local">${esc(p.localizacao||obraNome(p.obra_id))}</span><span class="atlas-remessa-item-status">${esc(p.status||'-')}</span></div>
-    </div>`).join('');
+    const celula=(classe,valor,tag='span')=>`<${tag} class="${classe}" role="cell" title="${esc(valor)}">${esc(valor)}</${tag}>`;
+    box.innerHTML=`<div class="atlas-transfer-tabela" role="table" aria-label="Patrimônios selecionados">
+      <div class="atlas-transfer-cabecalho" role="row"><span></span><span role="columnheader">Código</span><span role="columnheader">Patrimônio</span><span role="columnheader">Obra / setor</span><span role="columnheader">Status</span></div>
+      ${lista.map(p=>`<div class="atlas-transfer-linha" role="row">
+        <span class="atlas-transfer-check" role="cell" aria-label="Selecionado">✓</span>
+        ${celula('atlas-transfer-codigo',p.codigo_qr||'-','strong')}
+        ${celula('atlas-transfer-nome',p.nome_bem||'-')}
+        ${celula('atlas-transfer-obra',p.localizacao||obraNome(p.obra_id))}
+        ${celula('atlas-transfer-status',statusAmigavel(p.status||'-'))}
+      </div>`).join('')}
+    </div>`;
     atualizarSelecionados();
   }
 
@@ -204,7 +224,7 @@
     const p=patrimonioPorId(id);
     if(!p)return;
     const status=texto(p.status).toUpperCase();
-    if(checked && (p.ativo===false || status==='EM_TRANSITO')){
+    if(checked && (p.ativo===false || ['EM_TRANSITO','RESERVADO'].includes(status))){
       aviso('Este patrimônio não está disponível para uma nova transferência.');
       document.querySelectorAll(`.atlas-remessa-check[data-pat-id="${CSS.escape(String(id))}"]`).forEach(c=>c.checked=false);
       return;
@@ -239,7 +259,8 @@
     if(header) header.checked=checks.length>0 && checks.every(c=>c.checked);
   }
 
-  function cancelarSelecao(){
+  function cancelarSelecao(renderizar=true){
+    if(state.enviando)return;
     limparSelecaoVisual();
     state.modoSelecao=false;
     moduloPatrimonio()?.classList.remove('bdr-modo-selecao-remessa');
@@ -247,48 +268,12 @@
     const bar=document.getElementById('atlasRemessaSelecaoBar');
     if(bar)bar.hidden=true;
     modal('atlasNovaRemessaModal',false);
-    api().renderizar?.();
+    if(renderizar!==false) api().renderizar?.();
   }
 
   function configurarBuscaDestino(){
     const select=document.getElementById('atlasRemessaDestino');
-    const input=document.getElementById('atlasRemessaDestinoBusca');
-    const lista=document.getElementById('atlasRemessaDestinoOpcoes');
-    if(!select||!input||!lista)return;
-    const opcoes=[...select.options].filter(o=>o.value&&!o.disabled).map(o=>({id:o.value,nome:o.textContent.trim()}));
-    const atualizar=()=>{
-      const atual=opcoes.find(o=>o.id===select.value);
-      input.value=atual?atual.nome:'';
-    };
-    const fechar=()=>{lista.hidden=true;input.setAttribute('aria-expanded','false');};
-    const mostrar=()=>{
-      const filtro=input.value.trim().toLocaleLowerCase('pt-BR');
-      const filtradas=opcoes.filter(o=>o.nome.toLocaleLowerCase('pt-BR').includes(filtro)).slice(0,70);
-      lista.replaceChildren();
-      if(!filtradas.length){
-        const vazio=document.createElement('div');vazio.className='atlas-remessa-combo-vazio';vazio.textContent='Nenhuma obra encontrada';lista.append(vazio);
-      }
-      filtradas.forEach(o=>{
-        const botao=document.createElement('button');
-        botao.type='button';botao.className='atlas-remessa-combo-opcao';
-        botao.setAttribute('role','option');botao.textContent=o.nome;
-        botao.addEventListener('mousedown',e=>e.preventDefault());
-        botao.addEventListener('click',()=>{
-          select.value=o.id;atualizar();fechar();select.dispatchEvent(new Event('change',{bubbles:true}));
-        });
-        lista.append(botao);
-      });
-      lista.hidden=false;input.setAttribute('aria-expanded','true');
-    };
-    input.onfocus=()=>{input.select();mostrar();};
-    input.oninput=()=>{select.value='';mostrar();};
-    input.onkeydown=e=>{
-      if(e.key==='Escape'){fechar();atualizar();input.blur();}
-      if(e.key==='Enter'&&!lista.hidden){const primeiro=lista.querySelector('button');if(primeiro){e.preventDefault();primeiro.click();}}
-    };
-    input.onblur=()=>{setTimeout(()=>{if(!lista.contains(document.activeElement)){fechar();atualizar();}},120);};
-    select.onchange=()=>{atualizar();fechar();};
-    atualizar();fechar();
+    window.atlasMontarSeletorDestino?.(select);
   }
 
   function prepararModal(){
@@ -301,11 +286,11 @@
     document.getElementById('atlasRemessaVeiculo').value='';
     document.getElementById('atlasRemessaPlaca').value='';
     document.getElementById('atlasRemessaObs').value='';
-    configurarBuscaDestino();
     const destino=document.getElementById('atlasRemessaDestino');
     if(destino && origem){
       [...destino.options].forEach(opt=>{ if(String(opt.value)===String(origem)) opt.disabled=true; });
     }
+    configurarBuscaDestino();
     renderItensNova();
   }
 
@@ -417,7 +402,6 @@
       // Se faltar vínculo/preferência, registrar no console; não enviar globalmente.
       if(!total)console.warn('Atlas Remessas: aviso não enviado; nenhum destinatário elegível validado.');
 
-      console.info(`Atlas Remessas: ${total||0} destinatário(s) avisado(s) na obra de destino.`);
       return total||0;
     }catch(e){ console.warn('Atlas Remessas: notificação de destino não enviada',e.message||e); return 0; }
   }
@@ -425,7 +409,7 @@
   async function notificarOrigemRecebida(remessa){
     const gestor=window.AtlasGestorNotificacoes;
     const uid=remessa.solicitado_por_id||remessa.enviado_por_id;
-    if(!uid) return;
+    if(!uid||Number(uid)===Number(usuario().id||usuario().usuario_id)) return;
     const recusada=remessa.status==='CANCELADA';
     const divergencia=remessa.status==='RECEBIDA_DIVERGENCIA';
     const titulo=recusada?'Transferência patrimonial recusada':divergencia?'Transferência recebida com divergência':'Transferência patrimonial recebida';
@@ -471,6 +455,7 @@
   }
 
   function prepararTransporte(){
+    if(state.enviando)return;
     const origem=texto(document.getElementById('atlasRemessaOrigem')?.value);
     const destino=texto(document.getElementById('atlasRemessaDestino')?.value);
     if(!origem || !destino) return aviso('Selecione a obra de destino antes de preparar o transporte.');
@@ -485,10 +470,12 @@
     setTimeout(()=>document.getElementById('atlasRemessaMotorista')?.focus(),30);
   }
   function voltarTransporte(){
+    if(state.enviando)return;
     modal('atlasRemessaTransporteModal',false);
     modal('atlasNovaRemessaModal',true);
   }
   async function confirmarTransporte(){
+    if(state.enviando)return;
     const motorista=texto(document.getElementById('atlasRemessaMotorista')?.value);
     const placa=texto(document.getElementById('atlasRemessaPlaca')?.value).toUpperCase();
     if(!motorista) return aviso('Informe o motorista ou responsável pelo transporte.');
@@ -532,6 +519,7 @@
   }
 
   async function enviar(){
+    if(state.enviando)return;
     if(!podeMovimentar()) return alert('Você não tem permissão para movimentar patrimônios.');
     const origem=texto(document.getElementById('atlasRemessaOrigem').value);
     const destino=texto(document.getElementById('atlasRemessaDestino').value);
@@ -539,6 +527,7 @@
     if(origem===destino) return alert('Origem e destino precisam ser diferentes.');
     if(!state.itensSelecionados.size) return alert('Selecione pelo menos um patrimônio.');
     const itens=patrimonios().filter(p=>state.itensSelecionados.has(String(p.id))).map(p=>({patrimonio_id:Number(p.id)}));
+    if(itens.length!==state.itensSelecionados.size) return aviso('A seleção está incompleta. Volte à lista e confira os patrimônios antes de confirmar.');
     const u=usuario();
     const origemObj=obra(origem), destinoObj=destinosTransferencia().find(o=>texto(o.id)===destino);
     if(!destinoObj) return aviso('Obra de destino não autorizada em Obras Expedição.');
@@ -552,31 +541,41 @@
       p_motorista:texto(document.getElementById('atlasRemessaMotorista').value),p_veiculo:texto(document.getElementById('atlasRemessaVeiculo').value),
       p_placa:texto(document.getElementById('atlasRemessaPlaca').value),p_observacao:texto(document.getElementById('atlasRemessaObs').value),p_itens:itens
     };
-    const btn=document.getElementById('atlasBtnEnviarRemessa'); if(btn){btn.disabled=true;btn.textContent='Enviando...';}
+    // Bloqueia o botão realmente visível e impede duplo envio durante a RPC.
+    const transporte=document.getElementById('atlasRemessaTransporteModal');
+    const btn=document.getElementById('atlasBtnConfirmarTransporte');
+    const controles=[...new Set([btn,...(transporte?.querySelectorAll('button,input,select,textarea')||[])].filter(Boolean))];
+    const desabilitados=controles.map(el=>[el,el.disabled]);
+    const rotulo=btn?.textContent;
+    state.enviando=true;
+    controles.forEach(el=>el.disabled=true);
+    if(btn){btn.textContent='Confirmando...';btn.setAttribute('aria-busy','true');}
+    // Fluxo fiscal único no DEV. Sem fallback para a RPC legada.
+    let id;
     try{
-      const {data,error}=await db().rpc('atlas_criar_remessa_patrimonial',payload);
+      const {data,error}=await db().rpc('atlas_rp_piloto_criar',{p_dados:payload});
       if(error)throw error;
-      const remessa={id:data,codigo,empresa_id:payload.p_empresa_id,obra_origem_id:Number(origem),obra_destino_id:Number(destino),obra_origem_nome:payload.p_obra_origem_nome,obra_destino_nome:payload.p_obra_destino_nome,enviado_por_id:payload.p_enviado_por_id,enviado_por_nome:payload.p_enviado_por_nome,total_itens:itens.length,status:'AGUARDANDO_EXPEDICAO'};
-      await notificarExpedicao(remessa);
-      // Não fazer o usuário repetir a transferência para solicitar análise.
-      // A remessa já foi criada pela RPC; falha de aviso não reverte nem duplica a RP.
-      try{
-        const fiscal=await notificarFiscalRemessa(remessa);
-        if(!fiscal.enviadas&&!fiscal.anteriores){
-          console.warn('Atlas RP: romaneio criado, mas sem encaminhamento fiscal:',fiscal.motivo||'nenhum destinatário notificado');
-          window.bdrAvisoAtlas?.('Remessa criada, porém nenhum responsável fiscal recebeu a tarefa. Verifique EXPEDICAO_FISCAL e as notificações.','Atlas Patrimônio','warning',6500);
-        }
-      }catch(erroFiscal){
-        console.warn('Atlas RP: remessa criada; falha ao encaminhar romaneio fiscal:',erroFiscal);
-        window.bdrAvisoAtlas?.('Remessa criada, mas houve falha no aviso ao setor fiscal.','Atlas Patrimônio','warning',6500);
-      }
-      modal('atlasNovaRemessaModal',false);
-      await api().recarregar?.();
-      await carregarRemessas();
-      cancelarSelecao();
-      aviso(`Transferência ${codigo} encaminhada para a Expedição com ${itens.length} patrimônio(s).`);
-    }catch(e){ console.error(e); alert('Não foi possível criar a remessa: '+(e.message||e)); }
-    finally{ if(btn){btn.disabled=false;btn.textContent='↔ Enviar para Expedição';} }
+      id=data;
+    }catch(e){
+      console.error('Atlas RP: falha na confirmação',e);
+      alert('Não foi possível confirmar a remessa: '+(e.message||e)+'\nConfira se a remessa '+codigo+' já existe antes de tentar novamente.');
+      return;
+    }finally{
+      state.enviando=false;
+      desabilitados.forEach(([el,disabled])=>el.disabled=disabled);
+      if(btn){btn.textContent=rotulo;btn.removeAttribute('aria-busy');}
+    }
+    // A RPC confirmou a gravação. Feche a etapa atual imediatamente; as
+    // tarefas pós-gravação não podem atrasar a confirmação nem simular falha.
+    modal('atlasRemessaTransporteModal',false);
+    modal('atlasNovaRemessaModal',false);
+    cancelarSelecao(false);
+    aviso(`Transferência ${codigo} criada. Patrimônio(s) reservado(s) para Análise Fiscal.`);
+    const tarefas=await Promise.allSettled([
+      Promise.resolve().then(()=>api().recarregar?.()),
+      carregarRemessas(false)
+    ]);
+    tarefas.forEach(t=>{if(t.status==='rejected')console.warn('Atlas RP: tarefa pós-confirmação não concluída',t.reason);});
   }
 
   async function abrirCentral(aba){
@@ -613,6 +612,13 @@
 
   async function abrirDetalhe(id){
     const rem=state.remessas.find(r=>Number(r.id)===Number(id)); if(!rem)return;
+    try{
+      const atual=await db().from('atlas_patrimonio_remessas').select('*').eq('id',Number(id)).maybeSingle();
+      if(atual.error)throw atual.error;
+      if(!atual.data)throw new Error('Remessa indisponível.');
+      Object.assign(rem,atual.data);
+      if(rem.status==='EM_TRANSITO')await atualizarRecebimentosAutorizados();
+    }catch(e){return aviso('Não foi possível verificar a remessa: '+(e.message||e));}
     const {data:itens,error}=await db().from('atlas_patrimonio_remessa_itens').select('*').eq('remessa_id',id).order('id');
     if(error)return alert(error.message);
     document.getElementById('atlasRemessaDetalheTitulo').textContent=`${rem.codigo} • ${rem.status==='EM_TRANSITO'?'A RECEBER':statusAmigavel(rem.status)}`;
@@ -630,7 +636,8 @@
     if(!rem)return alert('Remessa não encontrada.');
     if(rem.status!=='EM_TRANSITO')return alert('Esta remessa não está em trânsito.');
     if(!podeMovimentar())return alert('Você não tem permissão para receber patrimônios.');
-    if(!remessaDestinoUsuario(rem))return alert('Esta remessa foi endereçada a outra obra. Somente a obra destinatária pode confirmar o recebimento.');
+    try{await atualizarRecebimentosAutorizados();}catch(e){return aviso('Não foi possível verificar a autorização de recebimento.');}
+    if(!remessaDestinoUsuario(rem))return aviso('Recebimento não autorizado. Confira o acesso ao destino e a permissão de receber a própria remessa.');
     if(!window.AtlasModal?.recebimento)return alert('O recebimento oficial da Expedição não está carregado.');
 
     const decisao=await window.AtlasModal.recebimento({
@@ -659,8 +666,7 @@
       });
       if(error)throw error;
       await carregarRemessas();
-      const atual=state.remessas.find(r=>Number(r.id)===Number(id));
-      if(atual){ atual.recebido_por_nome=u.nome||u.usuario; await notificarOrigemRecebida(atual); }
+      // A RPC registra o aviso ao remetente, inclusive em caso de divergência.
       modal('atlasRemessaDetalheModal',false);
       modal('atlasRemessasCentralModal',false);
       await api().recarregar?.();
@@ -805,7 +811,7 @@
     return `Movimentação${status?' → '+status:''}`;
   }
 
-  function fechar(id){ modal(id,false); }
+  function fechar(id){ if(state.enviando && ['atlasRemessaTransporteModal','atlasNovaRemessaModal'].includes(id))return; modal(id,false); }
   function init(){ carregarRemessas(); const params=new URLSearchParams(location.search); if(params.get('remessas')) setTimeout(()=>abrirCentral(params.get('remessas')),250); }
 
   window.AtlasPatrimonioRemessas={__loaded:true,statusPatrimonio,abrirNova,abrirComPatrimonios,iniciarSelecao,cancelarSelecao,continuarSelecao,voltarSelecao,modoSelecaoAtivo,estaSelecionado,alternarPorLinha,selecionarPagina,fechar,renderItensNova,origemMudou,selecionarItem,enviar,prepararTransporte,voltarTransporte,confirmarTransporte,abrirCentral,abrirDetalhe,receber,abrirHistoricoPatrimonio,carregar:carregarRemessas};
