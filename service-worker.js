@@ -1,5 +1,5 @@
 /* BDR ERP - Service Worker V4 SAFE OFFLINE */
-const BDR_CACHE_VERSION = "bdr-erp-v4.0.46-toggle-obras";
+const BDR_CACHE_VERSION = "bdr-erp-v4.0.73-fiscal-fluxo";
 
 const BDR_ASSETS = [
   "./",
@@ -10,10 +10,10 @@ const BDR_ASSETS = [
   "./CSS/dashboard/dashboard.css?v=20261210-toggle-obras",
   "./JS/dashboard/dashboard.js?v=20261209-modular",
   "./JS/dashboard/dashboard-dados.js?v=20261210-consulta-revisao",
-  "./JS/dashboard/dashboard-filtros.js?v=20261210-toggle-obras",
+  "./JS/dashboard/dashboard-filtros.js?v=20261210-analitico",
   "./JS/dashboard/dashboard-kpis.js?v=20261209-modular",
   "./JS/dashboard/dashboard-graficos.js?v=20261209-modular",
-  "./JS/dashboard/dashboard-insights.js?v=20261209-modular",
+  "./JS/dashboard/dashboard-insights.js?v=20261210-analitico",
   "./estoque.html",
   "./expedicao.html",
   "./patrimonio.html",
@@ -66,11 +66,13 @@ const BDR_ASSETS = [
   "./JS/triagem.js",
   "./JS/estoque.js",
   "./JS/expedicao.js",
-  "./JS/expedicao/expedicaoBoot.js?v=20261209-central-integrada",
+  "./JS/expedicao/expedicaoBoot.js?v=20261218-fiscal-fluxo-r5",
   "./JS/expedicao/expedicaoCore.js?v=20261209-central-integrada",
   "./JS/patrimonioService.js",
   "./JS/patrimonio/patrimonio.js",
-  "./JS/patrimonio/patrimonio.js?v=20261210-filtro-obras",
+  "./JS/patrimonio/patrimonio.js?v=20261218-fiscal-fluxo-r2",
+  "./JS/patrimonio/patrimonio-remessas.js?v=20261218-fiscal-fluxo-r2",
+  "./JS/atlasConsultasPublicas.js?v=20261213-ncm-coluna",
   "./JS/movimentacao.js",
   "./JS/usuarios.js"
 ];
@@ -142,7 +144,13 @@ self.addEventListener("fetch", event => {
   if(req.method !== "GET") return;
 
   const url = new URL(req.url);
-  if(url.hostname.includes("supabase.co")) return;
+  // Documentos fiscais autenticados nunca entram no cache do PWA.
+  if(url.hostname==="arquivos.sathtech.com.br" && url.pathname.startsWith("/api/fiscal/rp/")) return;
+  if(url.hostname.includes("supabase.co") || url.hostname === "brasilapi.com.br" ||
+     url.hostname === "viacep.com.br" || url.hostname === "tile.openstreetmap.org" ||
+     url.hostname === "api.geoapify.com" || url.hostname === "nominatim.openstreetmap.org" ||
+     url.hostname === "server.arcgisonline.com" || url.hostname.endsWith(".arcgis.com") ||
+     url.hostname.endsWith(".arcgisonline.com")) return; // Geocodificação e imagens autenticadas fora do Cache Storage do PWA.
 
   if(url.hostname.includes("cdn.jsdelivr.net") || url.hostname.includes("cdnjs.cloudflare.com")){
     event.respondWith(
@@ -248,5 +256,6 @@ self.addEventListener("notificationclick",event=>{
 
 self.addEventListener("message", event => {
   if(event.data?.type === "SKIP_WAITING") event.waitUntil(self.skipWaiting());
+  if(event.data?.type === "BDR_FISCAL_CACHE_SEGURO" && event.ports?.[0]) event.ports[0].postMessage({fiscalCacheSeguro:true});
   if(event.data?.type === "BDR_GET_VERSION" && event.ports?.[0]) event.ports[0].postMessage({version:BDR_CACHE_VERSION});
 });
