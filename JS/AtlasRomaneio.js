@@ -461,6 +461,7 @@
       .atlas-rp-trigger:disabled,.atlas-rp-dispatch:disabled,.atlas-rp-panel button:disabled{opacity:.55;cursor:not-allowed}
       .atlas-rp-panel[hidden],.atlas-rp-panel [hidden]{display:none!important}
       .atlas-rp-panel{position:fixed;right:14px;top:var(--atlas-rp-top,80px);z-index:2147483100;width:min(390px,calc(100vw - 28px));max-height:calc(100dvh - var(--atlas-rp-top,80px) - 12px);display:flex;flex-direction:column;box-sizing:border-box;background:#fff;border:1px solid #d4dde8;border-radius:13px;box-shadow:0 16px 48px #15233b35;color:#24344e;text-align:left;font:13px/1.4 Arial,Helvetica,sans-serif;overflow:hidden}
+      .atlas-rp-trigger.atlas-rp-trigger-analise{min-width:190px;justify-content:center;background:#fef3c7;border-color:#f3d48b;color:#92400e;font-size:12px}#atlasRPFiscalPainel{position:relative}.atlas-rp-compact .atlas-rp-panel-body{overflow-x:hidden}.atlas-rp-compact .atlas-rp-fiscal-card{min-width:0;width:100%;max-width:100%}.atlas-rp-panel.atlas-rp-compact{position:absolute;top:calc(100% + 3px);left:0;right:auto;width:100%;max-height:none;border-radius:8px;box-shadow:0 6px 20px #15233b25}.atlas-rp-compact .atlas-rp-panel-head{display:none}.atlas-rp-compact .atlas-rp-panel-body{padding:3px;gap:3px}.atlas-rp-compact .atlas-rp-fiscal-opcoes{display:grid;grid-template-columns:1fr;gap:2px}.atlas-rp-compact .atlas-rp-fiscal-card{min-height:32px;padding:7px 5px;border:0;border-radius:4px;display:flex;flex-direction:row;align-items:center;gap:7px;white-space:normal;font:700 12px/1.2 Arial,Helvetica,sans-serif}.atlas-rp-compact .atlas-rp-fiscal-card:first-child{background:#eff6ff;color:#1d4ed8}.atlas-rp-compact .atlas-rp-fiscal-card:nth-child(2){background:#ecfdf3;color:#15803d}.atlas-rp-compact .atlas-rp-fiscal-card b{font-size:inherit;color:inherit}.atlas-rp-compact .atlas-rp-fiscal-card small{display:none}
       .atlas-rp-panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:13px 15px;border-bottom:1px solid #e4eaf1;flex:none}
       .atlas-rp-panel-head h2{font-size:16px;line-height:1.2;margin:0;color:#172a41}.atlas-rp-panel-head small{font-size:11px;color:#64748b;margin-top:3px}
       .atlas-rp-panel-body{display:grid;gap:11px;padding:14px 15px;overflow:auto;min-height:0}
@@ -1020,9 +1021,10 @@
     const anexado=f.tem_pdf===true&&['NFE_EMITIDA','PDF_TESTE'].includes(f.decisao),teste=f.decisao==='PDF_TESTE';
     if(!pendente&&!anexado&&!f.pode_saida)return '';
     const btn=(icone,rotulo,acao,classe='atlas-rp-secondary')=>`<button class="${classe}" type="button" onclick="${acao}"><i class="fa-solid ${icone}" aria-hidden="true"></i> ${rotulo}</button>`;
+    const emAnalise=pendente&&upper(doc.status)==='ANALISE_FISCAL';
     const abrir=pendente||anexado;
     let html='<div class="atlas-rp-tools">';
-    if(abrir)html+=`<button class="atlas-rp-trigger" id="atlasRPTrigger" type="button" data-state="${anexado?(teste?'test':'attached'):'pending'}" aria-expanded="false" aria-controls="atlasRPPanel" onclick="AtlasRomaneio.rpFiscalToggle()"><i class="fa-solid ${anexado?'fa-file-pdf':'fa-paperclip'}" aria-hidden="true"></i> ${anexado?(teste?'PDF anexado':'NF-e anexada'):'Anexar NF-e'}${anexado?' <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>':''}</button>`;
+    if(abrir)html+=`<button class="atlas-rp-trigger${emAnalise?' atlas-rp-trigger-analise':''}" id="atlasRPTrigger" type="button" data-state="${anexado?(teste?'test':'attached'):'pending'}" aria-expanded="false" aria-controls="atlasRPPanel" onclick="AtlasRomaneio.rpFiscalToggle()"><i class="fa-solid ${anexado?'fa-file-pdf':(emAnalise?'fa-file-circle-check':'fa-paperclip')}" aria-hidden="true"></i> ${anexado?(teste?'PDF anexado':'NF-e anexada'):(emAnalise?'Análise Fiscal':'Anexar NF-e')}${(anexado||emAnalise)?' <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>':''}</button>`;
     if(f.pode_saida===true)html+=btn('fa-truck','Confirmar saída','AtlasRomaneio.rpFiscalSaida()','atlas-rp-dispatch');
     html+='</div>';
     if(!abrir)return html;
@@ -1031,8 +1033,8 @@
       ${tipo==='Pdf'?'<button id="atlasRPPrevia" type="button" class="atlas-rp-file-preview" aria-label="Visualizar PDF selecionado" title="Visualizar PDF selecionado" onclick="AtlasRomaneio.rpFiscalPrevia()" hidden><i class="fa-solid fa-eye" aria-hidden="true"></i></button>':''}
       <button id="atlasRP${tipo}Limpar" type="button" class="atlas-rp-file-clear" aria-label="Remover ${tipo==='Pdf'?'PDF':'XML'}" title="Remover arquivo" onclick="AtlasRomaneio.rpFiscalLimpar('${tipo}')" hidden><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
     </div>`;
-    html+=`<section id="atlasRPPanel" class="atlas-rp-panel" role="dialog" aria-labelledby="atlasRPPanelTitle" hidden>
-      <header class="atlas-rp-panel-head"><div><h2 id="atlasRPPanelTitle">${anexado?'Documentação anexada':'Anexar NF-e'}</h2><small>${esc(referenciaRomaneio(doc))}</small></div><button type="button" class="atlas-doc-close" aria-label="Fechar documentação" onclick="AtlasRomaneio.rpFiscalToggle(false)"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+    html+=`<section id="atlasRPPanel" class="atlas-rp-panel${emAnalise?' atlas-rp-compact':''}" role="dialog" aria-labelledby="atlasRPPanelTitle" hidden>
+      <header class="atlas-rp-panel-head"><div><h2 id="atlasRPPanelTitle">${anexado?'Documentação anexada':(emAnalise?'Análise Fiscal':'Anexar NF-e')}</h2><small>${esc(referenciaRomaneio(doc))}</small></div><button type="button" class="atlas-doc-close" aria-label="Fechar documentação" onclick="AtlasRomaneio.rpFiscalToggle(false)"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
       <div class="atlas-rp-panel-body">`;
     if(anexado){
       html+=`<div class="atlas-rp-panel-doc"><i class="fa-solid fa-file-pdf" aria-hidden="true"></i><div><b>${teste?'PDF anexado':('DANFE · NF-e '+esc(f.numero_nfe||'—'))}</b><small>${f.tem_xml&&!teste?'PDF e XML':'PDF'}</small></div></div>`;
@@ -1041,6 +1043,8 @@
       if(!teste&&f.tem_xml)html+=btn('fa-file-code','Baixar XML',"AtlasRomaneio.rpFiscalBaixar('XML')");
       if(teste)html+='<p class="atlas-rp-panel-disclaimer">Documento de teste, sem validade fiscal.</p>';
       else if(f.conferencia_manual)html+='<p class="atlas-rp-panel-note">Conferência manual, sem validação oficial na SEFAZ.</p>';
+    }else if(emAnalise){
+      html+=`<div class="atlas-rp-fiscal-opcoes"><button type="button" class="atlas-rp-fiscal-card" onclick="AtlasRomaneio.rpFiscalAcao('EXIGIR')"><i class="fa-solid fa-file-lines" aria-hidden="true"></i><b>Necessita NF-e</b><small>Encaminhar para emissão da nota fiscal.</small></button><button type="button" class="atlas-rp-fiscal-card" onclick="AtlasRomaneio.rpFiscalAcao('DISPENSAR')"><i class="fa-solid fa-circle-check" aria-hidden="true"></i><b>Não necessita NF-e</b><small>Registrar a dispensa e liberar para expedição.</small></button></div><p id="atlasRPFeedback" class="atlas-rp-feedback" role="status" aria-live="polite" hidden></p><button id="atlasRPAtualizar" class="atlas-rp-secondary" type="button" onclick="AtlasRomaneio.atualizarAssinaturas()" hidden>Atualizar documento</button>`;
     }else if(f.central_fiscal_habilitada===true){
       html+=arquivo('Pdf','DANFE (PDF) *','.pdf,application/pdf','fa-file-pdf','Selecionar PDF')
         +arquivo('Xml','XML da NF-e <small>(opcional)</small>','.xml,application/xml,text/xml','fa-file-code','Selecionar XML');
@@ -1052,7 +1056,7 @@
        <p id="atlasRPFeedback" class="atlas-rp-feedback" role="status" aria-live="polite" hidden></p><button id="atlasRPAtualizar" class="atlas-rp-secondary" type="button" onclick="AtlasRomaneio.atualizarAssinaturas()" hidden>Atualizar documento</button>`;
     }else html+='<p class="atlas-rp-panel-disclaimer">A Central de Arquivos ainda não está habilitada para esta remessa.</p>';
     html+='</div>';
-    if(pendente){
+    if(pendente&&!emAnalise){
       html+='<footer class="atlas-rp-panel-footer">';
       if(f.central_fiscal_habilitada===true)html+='<p class="atlas-rp-panel-note">Ao anexar e liberar, você confirma que o documento corresponde ao romaneio e que os dados fiscais informados foram conferidos. Sem validação oficial na SEFAZ.</p>';
       if(f.central_fiscal_habilitada===true)html+=`<button id="atlasRPSubmit" class="atlas-rp-primary" type="button" onclick="AtlasRomaneio.rpFiscalAcao('ANEXAR')"><i class="fa-solid fa-paperclip" aria-hidden="true"></i> Anexar e liberar</button>`;
@@ -1066,11 +1070,14 @@
     const abrir=typeof forcar==='boolean'?forcar:painel.hidden;
     if(abrir){
       const topo=Math.max(8,Math.min(botao.getBoundingClientRect().bottom+8,global.innerHeight-290));
-      painel.style.setProperty('--atlas-rp-top',topo+'px');
+      const rect=botao.getBoundingClientRect();
+      const compacto=painel.classList.contains('atlas-rp-compact');
+      painel.style.setProperty('--atlas-rp-top',(compacto?Math.max(8,Math.min(rect.bottom+4,global.innerHeight-90)):topo)+'px');
+      if(compacto){painel.style.setProperty('--atlas-rp-width',rect.width+'px');painel.style.setProperty('--atlas-rp-right',Math.max(0,global.innerWidth-rect.right)+'px');}
       document.querySelectorAll('.atlas-doc-toolbar-menu[open]').forEach(x=>x.open=false);
     }
     painel.hidden=!abrir;botao.setAttribute('aria-expanded',String(abrir));
-    if(abrir)painel.querySelector('button')?.focus();else if(restaurarFoco)botao.focus();
+    if(abrir)painel.querySelector(painel.classList.contains('atlas-rp-compact')?'.atlas-rp-fiscal-card':'button')?.focus();else if(restaurarFoco)botao.focus();
   }
   function rpFiscalFeedback(msg='',kind='warning'){
     const el=document.getElementById('atlasRPFeedback');if(!el)return;
@@ -1282,13 +1289,23 @@
   }
   async function rpFiscalAcao(acao){
     const doc=documentoAtual;
-    if(rpFiscalBusy||rpFiscalRevisar||!doc?.rpFiscal?.pode_decidir||!['ANEXAR','DISPENSAR'].includes(acao)
+    if(rpFiscalBusy||rpFiscalRevisar||!doc?.rpFiscal?.pode_decidir||!['ANEXAR','DISPENSAR','EXIGIR'].includes(acao)
       ||!['ANALISE_FISCAL','AGUARDANDO_NFE'].includes(upper(doc.status)))return;
     if(acao==='ANEXAR'&&rpLeituraPdf){rpFiscalFeedback('Aguarde a leitura do PDF e confira os dados antes de liberar.','busy');return;}
     if(fiscalMudou()){rpFiscalFeedback('Salve os valores fiscais antes de continuar.');return aviso('Salve a conferência dos valores fiscais antes de continuar.');}
     rpFiscalBusy=true;rpFiscalBotoes(true);
     let concluirAviso=null,envioIniciado=false,exigencia=false,modo=acao;
     try{
+      if(acao==='EXIGIR'){
+        if(upper(doc.status)!=='ANALISE_FISCAL')return;
+        if(!await confirmarRomaneio('Necessita NF-e','Confirma que esta movimentação necessita de NF-e? O romaneio aguardará a emissão.','Confirmar exigência')||documentoAtual!==doc)return;
+        if(fiscalMudou())throw new Error('Salve os valores fiscais antes de continuar.');
+        envioIniciado=true;
+        const {error}=await db().rpc('atlas_rp_piloto_decidir',{p_id:doc.id,p_acao:'EXIGIR',p_xml:null,p_pdf:null});
+        if(error)throw error;
+        await rpFiscalAtualizar(doc,'Exigência registrada. Aguardando NF-e.');
+        return;
+      }
       if(acao==='ANEXAR'){
         if(doc.rpFiscal.central_fiscal_habilitada!==true)throw new Error('Central de Arquivos não habilitada para esta remessa.');
         const ax=document.getElementById('atlasRPXml')?.files?.[0],ap=document.getElementById('atlasRPPdf')?.files?.[0];
